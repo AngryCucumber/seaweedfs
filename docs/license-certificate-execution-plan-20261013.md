@@ -73,7 +73,7 @@
 - filer 按 `notification.toml` 向外部队列（Kafka、SQS 等）发送的元数据事件在服务端生成，内联正文不隐藏；该出口由运维配置，与内部维护同级（P3 补记）。
 - 超额被拒（`NODE_REJECTED`）的 filer 只拒绝自身的 HTTP/S3 读取与 gRPC 内联正文；它仍接受写入、提供元数据与 `LookupVolume`，经它取得分块位置后直连 volume 读取的客户端（mount、`fs.cat` 等）不受影响，因为 volume 的证书有效。filer 额度约束的是能经 HTTP/S3 对外提供读取的 filer，不阻止超额 filer 充当 mount 的元数据端点（P4 补记）。
 - volume server `-dir` 下的 `.dat/.idx` 文件本身不加密；证书不是数据保密方案。整机时间与状态一起回滚、替换二进制，离线证书不能完全防住。
-- `filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` 是独立进程，没有内部令牌，证书无效时被拦（第 9 节决策 3），遇到隐藏正文的事件停在原偏移，续期后续传（1.5）。S3 `CopyObject` 的源读取经 F1 被拦，并按 5.2 做状态校验。
+- `filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` 是独立进程，没有内部令牌，证书无效时被拦（第 9 节决策 3），遇到隐藏正文或读分块被拒的事件停在原偏移，续期后续传（1.5；分块一项 2026-11-12 补上，8.23 审查补充 A）。S3 `CopyObject` 的源读取经 F1 被拦，并按 5.2 做状态校验。
 - master 的静态 `-peers` 由启动前的本地证书检查约束（v9，3.4）；hashicorp 已有 raft 配置的成员重启只计数不检查。
 - 成员账本按批次（≤ 5 秒）复制并要求 voter 多数派确认；切主最多丢最近一个未确认批次内新加入的节点记录，不承诺固定秒数（3.4）。
 - 节点额度按节点通告的地址计，同一地址只容一个存活的节点进程（2026-11-12，8.23 H2）。进程的实例 id 由节点自报，伪造它（让多个进程报同一个 id 与地址）需要改二进制，与上文"替换二进制不能完全防住"同属一类；不带实例 id 的旧版节点可以共用一个地址，但旧版节点本来就不执行读守卫。
@@ -1199,6 +1199,16 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 - M4：持有序号 1 证书的单 master 换成另一套测试根的二进制后为 `NO_LICENSE`，`unusable_certificates` 为 `license: LICENSE_UNTRUSTED_KID kid "licensetest" is not trusted`，10 秒后 `state.json` 仍是原证书、账本 3 条；换回原二进制立即 `VALID`、序号 1。
 - M3：3 台 goraft master 以序号 1 的 `-license.file` 组建并导入序号 2；follower m2 停机、删除 `license` 目录、`license.init` 后仍以序号 1 的 `-license.file` 重启。修复后 30 秒内 m2 持有序号 2（goraft 重新加入的前 15 秒它的 HTTP 不应答），leader 的 `voters_acked` 在它不可达期间不含它、追上后列入；leader 全程只对账 1 次，任期未变，序号 2 来自每轮推送而不是换任期。修复前同样流程 30 秒后 m2 仍是序号 1，`voters_acked` 却一直列着它。
 - 未在真实集群上验证：L1–L4、L6 只有单测；M5 需要旧版客户端，只有单测与读码；"证书无效时读内容的出口是否还有遗漏"仍未审。线上部署（`/data/massdb-oss`、Redis 7100–7105、Cassandra）没有触碰，其进程验证前后均已连续运行 3 天以上。测试进程已停止、网络命名空间已删除，目录与日志保留在虚拟机 `/root/claude-p5/lic16/`，脚本另存本机 `dist/audit-r16/vm/`（`lic16.sh`、`m2.sh`、`m3.sh`、签发工具 `signer.go`）。
+
+**审查补充：读出口清点（2026-11-12，基于 `82f828b8a`，另一会话只读完成）：** 逐个核对证书无效时返回文件内容的出口：volume HTTP GET（V1）与 7 个数据 RPC、filer HTTP（F1、F2、三处元数据出口）、filer gRPC 带 Entry 的 6 个响应与 `KvGet`、S3 `GetObject`/`CopyObject`/`UploadPartCopy`、webdav、mount（含 `copy_file_range`）、`fs.cat`/`filer.cat`、`volume.check.disk`、`weed backup`、`filer.meta.backup`、`filer.remote.*`、IAM、master 都有守卫或不返回正文，ftpd 未接入命令；内部读令牌只由 `filer_server.go:261` 设置，只在三个维护读取与 filer/volume 之间附加。没有发现绕过守卫读到正文的出口。另有以下问题：
+
+| # | 问题 |
+| --- | --- |
+| A（高，丢数据，非泄露） | 拒读态下复制命令写坏目标端且偏移照常前进，续期后不修复，与决策 3 和手册第 8 节"续期后续传"不符（S20 只覆盖隐藏内联正文）。filer sink（`filer.sync`、`filer.replicate`）：`fetch_write.go:86` 不看状态码，把 403 的 JSON 当分块上传，即使补上检查，`filer_sink.go:131-136` 出错也只 `return nil` 跳过条目。local、gcs、azure、b2 sink（`filer.backup`）：`replication_util.go:24-36` 把 403 当不可重试错误吞掉，而目标已以 `O_TRUNC` 打开（gcs、b2 的 writer 在 defer 里提交），复现中一次 chmod 把已备份的 `hello world` 截成 0 字节。`filer.sync` 的任务队列另外只重试含 "transport" 的错误，其余错误记日志后照样推进水位。`s3sink` 与 `filer.remote.sync` 报错停下，不受影响 |
+| B（中） | MQ broker 订阅时从内存 `LogBuffer` 下发消息（`local_partition.go:93`），`mq/` 下没有授权代码，只有读落盘日志的部分被 V1 拦；拒读态下实时发布订阅照常，到期前留在内存的消息也能读到。1.1–1.3 没有提到 MQ 消息读取。待定：记为 1.3 的边界，或让 broker 接收授权状态、建流时拒绝 |
+| 低 | mount（默认 128 MB 块缓存、每句柄 32 块）与 webdav（进程级共享 32 块）的缓存会保留到期前读过的块，与"已开始的流不中断"同类；L7 的取回途径还有 rename 或硬链接到 `/topics/**/*.offset`、在 `/etc/` 下给隐藏文件建硬链接（硬链接一条为读码推断）；`weed download` 在拒读态把 403 正文写进输出文件并以 0 退出。均未写入 1.3，待定 |
+
+**审查补充 A 实施（2026-11-12，用户同意"改动不大则修"）：** 只针对授权拒读，不改上游对其他错误的处理。`util/http` 新增 `ErrLicenseDenied` 与 `LicenseDenied(url, resp)`（403 且带 `license.ReasonHeader`），`ReadUrlAsStreamWithHeader` 与加密读取的 `getAuthenticatedWithHeader` 遇到时返回不可重试的 `ErrLicenseDenied`（`readEncryptedUrl` 的包装由 `%v` 改为 `%w`）。`CopyFromChunkViews` 在所有地址都失败且其中有授权拒读时返回它；其余客户端错误（低于 499、404 除外）仍照上游跳过该分块。filer sink 的 `fetchAndWrite` 在上传前检查 `LicenseDenied`，`replicateOneChunk` 的包装改为 `%w`，`CreateEntry`、`UpdateEntry` 对授权拒读返回错误而不是跳过。local、gcs、b2、azure sink 改为读到第一个字节时才打开、截断或创建目标（azure 的"目标更新则跳过"改经 `errSkipOverwrite`），空文件在复制结束后创建。`filer.sync` 的 `MetadataProcessor` 对 `ErrLicenseDenied` 每 `licenseDeniedRetryInterval`（5 秒）重试该任务（首次打一条 warn），作为最老任务压住水位；`filer.backup` 本来就以 `RetryForeverOnError` 在出错事件上重试，不需改。`filer.replicate` 出错时交给消息队列的 `onFailureFn`，是否重投取决于队列。残余：证书恰好在一个文件的两个分块之间到期时，目标端该文件暂时不完整，续期后重放时重写；`filer.backup -disableErrorRetry` 仍会跳过出错事件。单测：`replication/license_denied_test.go` 的 `TestLocalSinkStopsOnLicenseDenied`（拒读时 `CreateEntry`、`UpdateEntry` 都返回 `ErrLicenseDenied`，原备份 `hello` 不变；放行后重放写成 `world`；401 照上游跳过；空文件照常创建）与 `TestFilerSinkStopsOnLicenseDenied`（假 filer 兼作源与目标），`command` 的 `TestMetadataProcessorHoldsLicenseDeniedJob`（拒读期间重试 3 次以上、水位不动，放行后推进；其他错误只试 1 次即推进），`util/http` 的 `TestReadLicenseDenied`（明文与加密两条路径，无该头的 403 不算）。四项在修复前的代码上都失败（前两项返回 nil，第三项等不到重试，第四项不是 `ErrLicenseDenied`）。gcs、b2、azure 的延后打开只有读码，没有云端实测。
 
 ---
 

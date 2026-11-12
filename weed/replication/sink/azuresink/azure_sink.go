@@ -3,6 +3,7 @@ package azuresink
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"net/http"
@@ -96,6 +97,9 @@ func (g *AzureSink) DeleteEntry(key string, isDirectory, deleteIncludeChunks boo
 
 }
 
+// errSkipOverwrite ends the copy of an entry whose blob changed after it.
+var errSkipOverwrite = errors.New("skip overwriting")
+
 func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
 
 	key = cleanKey(key)
@@ -116,29 +120,44 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 		accessCondition.ModifiedAccessConditions.IfUnmodifiedSince = time.Unix(entry.Attributes.Mtime, 0)
 	}
 
-	res, err := appendBlobURL.Create(context.Background(), azblob.BlobHTTPHeaders{}, azblob.Metadata{}, accessCondition, azblob.BlobTagsMap{}, azblob.ClientProvidedKeyOptions{}, azblob.ImmutabilityPolicyOptions{})
-	if res != nil && res.StatusCode() == http.StatusPreconditionFailed {
-		glog.V(0).Infof("skip overwriting %s/%s: %v", g.container, key, err)
+	// The blob is created at the first byte read, not before: a read the
+	// license denies leaves the stored blob as it was until the event is
+	// replayed (plan 8.23, review item A).
+	created := false
+	create := func() error {
+		if created {
+			return nil
+		}
+		res, err := appendBlobURL.Create(context.Background(), azblob.BlobHTTPHeaders{}, azblob.Metadata{}, accessCondition, azblob.BlobTagsMap{}, azblob.ClientProvidedKeyOptions{}, azblob.ImmutabilityPolicyOptions{})
+		if res != nil && res.StatusCode() == http.StatusPreconditionFailed {
+			glog.V(0).Infof("skip overwriting %s/%s: %v", g.container, key, err)
+			return errSkipOverwrite
+		}
+		if err != nil {
+			return err
+		}
+		created = true
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 
 	writeFunc := func(data []byte) error {
+		if err := create(); err != nil {
+			return err
+		}
 		_, writeErr := appendBlobURL.AppendBlock(context.Background(), bytes.NewReader(data), azblob.AppendBlobAccessConditions{}, nil, azblob.ClientProvidedKeyOptions{})
 		return writeErr
 	}
 
+	var err error
 	if len(entry.Content) > 0 {
-		return writeFunc(entry.Content)
+		err = writeFunc(entry.Content)
+	} else if err = repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc); err == nil {
+		err = create()
 	}
-
-	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc); err != nil {
-		return err
+	if errors.Is(err, errSkipOverwrite) {
+		return nil
 	}
-
-	return nil
+	return err
 
 }
 

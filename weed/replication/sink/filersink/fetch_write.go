@@ -68,7 +68,7 @@ func (fs *FilerSink) replicateOneChunk(sourceChunk *filer_pb.FileChunk, path str
 
 	fileId, err := fs.fetchAndWrite(sourceChunk, path)
 	if err != nil {
-		return nil, fmt.Errorf("copy %s: %v", sourceChunk.GetFileIdString(), err)
+		return nil, fmt.Errorf("copy %s: %w", sourceChunk.GetFileIdString(), err)
 	}
 
 	return &filer_pb.FileChunk{
@@ -90,6 +90,10 @@ func (fs *FilerSink) fetchAndWrite(sourceChunk *filer_pb.FileChunk, path string)
 		return "", fmt.Errorf("read part %s: %v", sourceChunk.GetFileIdString(), err)
 	}
 	defer util_http.CloseResponse(resp)
+	// Not the 403 body as chunk data (plan 8.23, review item A).
+	if err := util_http.LicenseDenied(sourceChunk.GetFileIdString(), resp); err != nil {
+		return "", err
+	}
 
 	uploader, err := operation.NewUploader()
 	if err != nil {

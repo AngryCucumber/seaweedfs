@@ -99,10 +99,23 @@ func (g *GcsSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []in
 	totalSize := filer.FileSize(entry)
 	chunkViews := filer.ViewFromChunks(g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
 
-	wc := g.client.Bucket(g.bucket).Object(key).NewWriter(context.Background())
-	defer wc.Close()
+	// The object is written from the first byte read, not before: a read
+	// the license denies leaves the stored object as it was until the event
+	// is replayed (plan 8.23, review item A).
+	var wc *storage.Writer
+	open := func() {
+		if wc == nil {
+			wc = g.client.Bucket(g.bucket).Object(key).NewWriter(context.Background())
+		}
+	}
+	defer func() {
+		if wc != nil {
+			wc.Close()
+		}
+	}()
 
 	writeFunc := func(data []byte) error {
+		open()
 		_, writeErr := wc.Write(data)
 		return writeErr
 	}
@@ -115,6 +128,7 @@ func (g *GcsSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []in
 		return err
 	}
 
+	open()
 	return nil
 
 }

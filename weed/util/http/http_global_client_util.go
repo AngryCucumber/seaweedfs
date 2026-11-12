@@ -14,9 +14,28 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/license"
 )
 
 var ErrNotFound = fmt.Errorf("not found")
+
+// ErrLicenseDenied is the error of a read the license denied: a 403 that
+// carries license.ReasonHeader. Copies stop on it instead of skipping the
+// data, as they do for other client errors (plan 8.23, review item A).
+var ErrLicenseDenied = errors.New("license denies reads")
+
+// LicenseDenied returns an error wrapping ErrLicenseDenied when r answers a
+// read the license denied, and nil otherwise.
+func LicenseDenied(fileUrl string, r *http.Response) error {
+	if r == nil || r.StatusCode != http.StatusForbidden {
+		return nil
+	}
+	reason := r.Header.Get(license.ReasonHeader)
+	if reason == "" {
+		return nil
+	}
+	return fmt.Errorf("%s: %s %s: %w", fileUrl, r.Status, reason, ErrLicenseDenied)
+}
 
 func Post(url string, values url.Values) ([]byte, error) {
 	r, err := GetGlobalHttpClient().PostForm(url, values)
@@ -76,6 +95,9 @@ func getAuthenticatedWithHeader(url, jwt string, header http.Header) ([]byte, bo
 	}
 
 	b, err := io.ReadAll(reader)
+	if err := LicenseDenied(url, response); err != nil {
+		return nil, false, err
+	}
 	if response.StatusCode >= 400 {
 		retryable := response.StatusCode >= 500
 		return nil, retryable, fmt.Errorf("%s: %s", url, response.Status)
@@ -334,6 +356,9 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 		return true, err
 	}
 	defer CloseResponse(r)
+	if err := LicenseDenied(fileUrl, r); err != nil {
+		return false, err
+	}
 	if r.StatusCode >= 400 {
 		if r.StatusCode == http.StatusNotFound {
 			return true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
@@ -394,7 +419,7 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 func readEncryptedUrl(fileUrl, jwt string, header http.Header, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte)) (bool, error) {
 	encryptedData, retryable, err := getAuthenticatedWithHeader(fileUrl, jwt, header)
 	if err != nil {
-		return retryable, fmt.Errorf("fetch %s: %v", fileUrl, err)
+		return retryable, fmt.Errorf("fetch %s: %w", fileUrl, err)
 	}
 	decryptedData, err := util.Decrypt(encryptedData, util.CipherKey(cipherKey))
 	if err != nil {

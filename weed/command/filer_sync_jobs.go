@@ -1,13 +1,20 @@
 package command
 
 import (
+	"errors"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// licenseDeniedRetryInterval is how long a job whose data the license
+// denies waits before it tries again; tests shorten it.
+var licenseDeniedRetryInterval = 5 * time.Second
 
 type MetadataProcessor struct {
 	activeJobs           map[int64]*filer_pb.SubscribeMetadataResponse
@@ -43,10 +50,25 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 	t.activeJobs[resp.TsNs] = resp
 	go func() {
 
-		if err := util.Retry("metadata processor", func() error {
-			return t.fn(resp)
-		}); err != nil {
-			glog.Errorf("process %v: %v", resp, err)
+		// A job whose data the license denies is retried until reads are
+		// allowed again: as the oldest job it holds the watermark, so the
+		// offset does not pass an event that was not copied (plan 8.23,
+		// review item A). Other errors are logged and skipped as upstream.
+		for attempt := 0; ; attempt++ {
+			err := util.Retry("metadata processor", func() error {
+				return t.fn(resp)
+			})
+			if errors.Is(err, util_http.ErrLicenseDenied) {
+				if attempt == 0 {
+					glog.Warningf("process %v: %v; retrying every %v until the license allows reads", resp, err, licenseDeniedRetryInterval)
+				}
+				time.Sleep(licenseDeniedRetryInterval)
+				continue
+			}
+			if err != nil {
+				glog.Errorf("process %v: %v", resp, err)
+			}
+			break
 		}
 
 		t.activeJobsLock.Lock()

@@ -90,25 +90,42 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 		return os.Mkdir(key, os.FileMode(entry.Attributes.FileMode))
 	}
 
+	// The file is truncated at the first byte read, not before: a read the
+	// license denies leaves the copy there as it was until the event is
+	// replayed (plan 8.23, review item A).
 	mode := os.FileMode(entry.Attributes.FileMode)
-	dstFile, err := os.OpenFile(util.ToShortFileName(key), os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	defer dstFile.Close()
-
-	fi, err := dstFile.Stat()
-	if err != nil {
-		return err
-	}
-	if fi.Mode() != mode {
-		glog.V(4).Infof("Modify file mode: %o -> %o", fi.Mode(), mode)
-		if err := dstFile.Chmod(mode); err != nil {
+	var dstFile *os.File
+	open := func() error {
+		if dstFile != nil {
+			return nil
+		}
+		f, err := os.OpenFile(util.ToShortFileName(key), os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
+		if err != nil {
 			return err
 		}
+		dstFile = f
+		fi, err := dstFile.Stat()
+		if err != nil {
+			return err
+		}
+		if fi.Mode() != mode {
+			glog.V(4).Infof("Modify file mode: %o -> %o", fi.Mode(), mode)
+			if err := dstFile.Chmod(mode); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
+	defer func() {
+		if dstFile != nil {
+			dstFile.Close()
+		}
+	}()
 
 	writeFunc := func(data []byte) error {
+		if err := open(); err != nil {
+			return err
+		}
 		_, writeErr := dstFile.Write(data)
 		return writeErr
 	}
@@ -121,7 +138,7 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 		return err
 	}
 
-	return nil
+	return open()
 }
 
 func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

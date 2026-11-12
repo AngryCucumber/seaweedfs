@@ -2,6 +2,7 @@ package filersink
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -17,6 +18,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 type FilerSink struct {
@@ -128,6 +130,10 @@ func (fs *FilerSink) CreateEntry(key string, entry *filer_pb.Entry, signatures [
 
 		replicatedChunks, err := fs.replicateChunks(entry.GetChunks(), key)
 
+		if errors.Is(err, util_http.ErrLicenseDenied) {
+			// replayed once reads are allowed (plan 8.23, review item A)
+			return fmt.Errorf("replicate entry chunks %s: %w", key, err)
+		}
 		if err != nil {
 			// only warning here since the source chunk may have been deleted already
 			glog.Warningf("replicate entry chunks %s: %v", key, err)
@@ -211,6 +217,9 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 
 		// replicate the chunks that are new in the source
 		replicatedChunks, err := fs.replicateChunks(newChunks, key)
+		if errors.Is(err, util_http.ErrLicenseDenied) {
+			return true, fmt.Errorf("replicate entry chunks %s: %w", key, err)
+		}
 		if err != nil {
 			glog.Warningf("replicate entry chunks %s: %v", key, err)
 			return true, nil

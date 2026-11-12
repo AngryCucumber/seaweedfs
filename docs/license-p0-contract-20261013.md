@@ -363,7 +363,7 @@ P3 修订：
 | 消费方 | 改动 |
 | --- | --- |
 | `pb/filer_pb_tail.go:63`（`WithFilerClientFollowMetadata`，全部订阅方的唯一入口） | `MetadataFollowOption` 增加 `FailOnHiddenContent`；为真时 `NewEntry.ContentHidden` 的事件返回 `ErrContentHidden`，调用方按既有循环从上次偏移重试 |
-| 落盘或转发正文的 5 个命令：`filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` | 置 `FailOnHiddenContent=true`：证书无效时停在该事件（与决策 3 一致），续期后从原偏移继续，不在目标端留下空文件 |
+| 落盘或转发正文的 5 个命令：`filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` | 置 `FailOnHiddenContent=true`：证书无效时停在该事件（与决策 3 一致），续期后从原偏移继续，不在目标端留下空文件。2026-11-12 修订（计划 8.23 审查补充 A）：读分块得到带 `X-MassDB-License-Reason` 的 403 时同样停在该事件：`util/http` 返回 `ErrLicenseDenied`，`CopyFromChunkViews` 与 filer sink 把它作为错误返回（其余客户端错误照上游跳过），local、gcs、azure、b2 sink 在读到第一个字节时才打开目标，`filer.sync` 的任务队列对它每 5 秒重试并压住偏移 |
 | 不消费正文的订阅方：mount、S3（`/etc/` 与 buckets 目录）、`filer.meta.tail`、`fs.verify` | 保持默认 false |
 | `filer.ReadInsideFiler`、`filer.ReadEntry`（`filer/read_write.go`） | 条目 `ContentHidden` 时返回 `ErrContentHidden`，不再返回空字节或补零字节 |
 | shell `fs.cat`、`weed filer.cat` | 同上，报错而不是输出补零内容 |

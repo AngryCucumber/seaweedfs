@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/rand"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/seaweedfs/seaweedfs/weed/license"
 )
 
 // A full chunk read of a gzip needle checks the gzip trailer also when the
@@ -56,6 +59,32 @@ func TestReadFullChunkChecksGzipTrailer(t *testing.T) {
 			case !corrupt && !bytes.Equal(got.Bytes(), data[:c.size]):
 				t.Errorf("%s: read %d bytes, want the first %d", c.name, got.Len(), c.size)
 			}
+		}
+	}
+}
+
+// A 403 with the license reason header is ErrLicenseDenied, plain or
+// encrypted; one without it is an ordinary client error (plan 8.23, review
+// item A).
+func TestReadLicenseDenied(t *testing.T) {
+	InitGlobalHttpClient()
+	withReason := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if withReason {
+			w.Header().Set(license.ReasonHeader, "EXPIRED")
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	for _, cipher := range [][]byte{nil, make([]byte, 32)} {
+		withReason = true
+		retryable, err := ReadUrlAsStream(srv.URL+"/3,01637037d6", cipher, false, true, 0, 5, func([]byte) {})
+		if !errors.Is(err, ErrLicenseDenied) || retryable {
+			t.Errorf("cipher %v: %v retryable %v", cipher != nil, err, retryable)
+		}
+		withReason = false
+		if _, err := ReadUrlAsStream(srv.URL+"/3,01637037d6", cipher, false, true, 0, 5, func([]byte) {}); err == nil || errors.Is(err, ErrLicenseDenied) {
+			t.Errorf("cipher %v without the header: %v", cipher != nil, err)
 		}
 	}
 }
