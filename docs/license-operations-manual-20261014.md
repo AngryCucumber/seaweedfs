@@ -142,6 +142,7 @@ echo "license.show" | weed shell -master=<master>:9333
 | `status` | 授权状态，见附录 A |
 | `role` / `leader` | 本 master 的角色与当前 leader |
 | `cluster_id`、`trust_root` | 集群标识；`trust_root` 为 `production` 或 `test`（测试根构建） |
+| `unusable_certificates` | 只在 `state.json` 里的证书本构建用不了（信任根不同、部署不符）时出现，写明原因；证书留在文件里，导入后被替换 |
 | `effective` / `newest` / `prev` | 当前生效、最新、过渡期旧证书的摘要（不含证书原文） |
 | `expires_at`、`days_remaining` | 生效证书的到期时间与剩余天数 |
 | `nodes` | 三类节点的 `online`、`grace`、`limit` |
@@ -155,7 +156,7 @@ echo "license.show" | weed shell -master=<master>:9333
 - **续期**：签发 `sequence` 更大的证书并导入。建议在 `days_remaining` 低于 30 时续期。序号更大的证书总是整体取代当前证书：期限可以更短、额度可以更低、功能可以更少，只要额度容纳当前账本（见下条）就接受，校验与导入的 `changes` 会列出这些变化（第 6 节）。导入错了只能再签一张序号更大的证书纠正，被取代的旧证书不能再导入（`LICENSE_SEQUENCE_NOT_INCREASING`）。
 - **提前签发**：`not_before` 在未来的证书可以提前导入，到点各节点按本地时钟自动切换，不需要再操作；期间额度取新旧证书的较小值，所以额度更低的未来证书导入后立即限制新加入的节点。若之后又导入一张序号更高的证书，它会整体替换前两张（`changes` 里的 `PENDING_DISCARDED`）。注意与 MassDB SQL 不同：MassDB SQL 拒绝额度更低的未来证书，OSS 接受。
 - **降额**：新证书任一类额度小于当前账本里该类的节点数（在线 + 宽限）时，导入返回 409 `LICENSE_NODE_LIMIT_TOO_SMALL`，原证书不变。先下线多余节点，等宽限期过去或手动释放，再导入。
-- **换钥**：公钥编译在二进制里，换钥只能发新版本。新公钥先随一个版本发布，所有可能回退到的版本都包含新公钥后，才改用新私钥签发；旧公钥在不再有版本或证书依赖它之后才能移除。
+- **换钥**：公钥编译在二进制里，换钥只能发新版本。新公钥先随一个版本发布，所有可能回退到的版本都包含新公钥后，才改用新私钥签发；旧公钥在不再有版本或证书依赖它之后才能移除。换上不信任已导入证书的二进制（另一套测试根、去掉旧 kid 的版本、从测试根换到生产根的第一个版本）时，master 按无证书运行：volume 与 filer 的新注册被拒、读取被拒，启动日志有 `the certificates in ... cannot be used`，`GET /license` 的 `unusable_certificates` 写明原因；证书原样留在 `state.json`，换回原来的二进制即恢复，导入新信任根签发的证书后被替换（2026-11-12 起；此前会在约 1 秒后从磁盘抹掉）。goraft 多 master 在启动检查处就会以 `NODE_LIMIT_EXCEEDED master <n>/0` 退出，所以换根要先用新根签发的证书经 `-license.file` 启动。
 - **释放宽限中的名额**：节点下线后 10 分钟内仍占名额。要立即释放，在 leader 上：
 
   ```bash

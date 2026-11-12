@@ -2,6 +2,7 @@ package license
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1866,5 +1867,80 @@ func TestManagerResyncsFollowerThatLostState(t *testing.T) {
 	c.elect("b")
 	if newestSeq(c.m("b")) != 2 {
 		t.Fatalf("new leader b holds %d", newestSeq(c.m("b")))
+	}
+}
+
+// A master started with a build that cannot verify the certificates of
+// state.json runs without a license but keeps them in the file, so the
+// build that trusts them finds them again; an import replaces them
+// (8.23 item M4).
+func TestManagerKeepsUnusableCertificates(t *testing.T) {
+	c := newFakeCluster(t, "a")
+	a := c.start("a", nil)
+	c.elect("a")
+	raw := certRaw(t, 1, nil)
+	if _, err := a.Import(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+		t.Fatal(err)
+	}
+	a.persistOrLog()
+	path := filepath.Join(c.dirs["a"], StateDirName, StateFileName)
+	newestOnDisk := func() string {
+		s, err := readStateFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Newest
+	}
+
+	otherKey := ed25519.NewKeyFromSeed([]byte("another-trust-root-key-32-bytes!"))
+	other, err := NewTrustStore(nil, trustManifestFor("other-kid", otherKey.Public().(ed25519.PublicKey)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := c.start("a", func(o *ManagerOption) { o.Trust = other })
+	c.elect("a")
+	if newestSeq(b) != 0 {
+		t.Fatal("an untrusted certificate was loaded")
+	}
+	if s := b.Status(); s.Status != ReasonNoLicense || s.UnusableCertificates == "" {
+		t.Fatalf("status %s, unusable_certificates %q", s.Status, s.UnusableCertificates)
+	}
+	if st := b.State(); st.Newest != "" || st.Prev != "" {
+		t.Fatal("the kept certificates are part of the state sent to other masters")
+	}
+	c.now.Add(watermarkPersistSeconds + 1)
+	b.tick()
+	b.persistOrLog()
+	if newestOnDisk() != string(raw) {
+		t.Fatal("the certificate was erased from state.json")
+	}
+
+	// Back to the build that trusts it.
+	a = c.start("a", nil)
+	c.elect("a")
+	if newestSeq(a) != 1 || a.Status().UnusableCertificates != "" {
+		t.Fatalf("after the rollback: sequence %d, unusable %q", newestSeq(a), a.Status().UnusableCertificates)
+	}
+	if got := a.Ledger().Entries; len(got) != 1 || got[0].Address != "v1:8080" {
+		t.Fatalf("ledger %v", got)
+	}
+
+	// The other build imports its own certificate, which replaces them.
+	b = c.start("a", func(o *ManagerOption) { o.Trust = other })
+	c.elect("a")
+	claims := baseClaims()
+	claims["sequence"] = 2
+	header, _ := json.Marshal(map[string]string{"alg": "Ed25519", "typ": certificateType, "kid": "other-kid"})
+	payload, _ := json.Marshal(claims)
+	input := b64(header) + "." + b64(payload)
+	signed := input + "." + b64(ed25519.Sign(otherKey, []byte(input)))
+	if _, err := b.Import([]byte(signed)); err != nil {
+		t.Fatal(err)
+	}
+	if newestOnDisk() != signed || b.Status().UnusableCertificates != "" {
+		t.Fatalf("after an import: unusable %q", b.Status().UnusableCertificates)
 	}
 }

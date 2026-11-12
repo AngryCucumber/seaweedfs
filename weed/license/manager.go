@@ -167,6 +167,12 @@ type Manager struct {
 	mu        sync.Mutex
 	clusterID string
 	certs     Certs
+	// kept holds the certificates of state.json this build cannot use (a
+	// different trust root, another deployment). They are written back
+	// unchanged while no other certificate replaces them, so a binary that
+	// trusts them still finds them; they are never sent to other masters
+	// (8.23 item M4).
+	kept keptCerts
 	key       []byte
 	clock     ClockState
 	ledger    *Ledger
@@ -280,15 +286,32 @@ func (m *Manager) load() error {
 		m.ledgerVer = s.Ledger.LedgerVersion
 	}
 	certs, err := parseCertPair(m.trust, s.Newest, s.Prev)
-	switch {
-	case err != nil:
-		glog.Errorf("license: ignore certificates in %s: %v", m.stateFile, err)
-	case certs.Newest != nil && certs.Newest.Claims.DeploymentID != m.clusterID:
-		glog.Errorf("license: ignore certificates in %s: deployment %s is not cluster %s", m.stateFile, certs.Newest.Claims.DeploymentID, m.clusterID)
-	default:
-		m.certs = certs
+	if err == nil && certs.Newest != nil && certs.Newest.Claims.DeploymentID != m.clusterID {
+		err = fmt.Errorf("deployment %s is not cluster %s", certs.Newest.Claims.DeploymentID, m.clusterID)
 	}
+	if err != nil {
+		m.kept = keptCerts{newest: s.Newest, prev: s.Prev, reason: err.Error()}
+		glog.Errorf("license: the certificates in %s cannot be used: %v; running without a license. They stay in the file until a certificate is imported; a binary that trusts them still finds them (operations manual section 7)", m.stateFile, err)
+		return nil
+	}
+	m.certs = certs
 	return nil
+}
+
+// keptCerts are certificates of state.json that this build cannot use.
+type keptCerts struct {
+	newest, prev string
+	reason       string
+}
+
+// certsToWriteLocked returns the certificates state.json is written with:
+// the usable ones, or, while there are none, the ones load kept.
+func (m *Manager) certsToWriteLocked() (newest, prev string) {
+	newest, prev = rawOf(m.certs.Newest), rawOf(m.certs.Prev)
+	if newest == "" && prev == "" {
+		return m.kept.newest, m.kept.prev
+	}
+	return newest, prev
 }
 
 // applyLicenseFile imports -license.file into the local state before raft
@@ -327,10 +350,11 @@ func (m *Manager) persist() error {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	m.mu.Lock()
+	newest, prev := m.certsToWriteLocked()
 	s := &stateFile{
 		ClusterID: m.clusterID,
-		Newest:    rawOf(m.certs.Newest),
-		Prev:      rawOf(m.certs.Prev),
+		Newest:    newest,
+		Prev:      prev,
 		Watermark: m.clock.Watermark,
 		RepairSeq: m.clock.RepairSeq,
 		Ledger:    &LedgerSnapshot{LedgerVersion: m.ledgerVer, Entries: m.ledger.Entries()},
@@ -1651,6 +1675,9 @@ type Status struct {
 	// only the leader knows. Check it before shrinking a goraft cluster.
 	VotersAcked   []string `json:"voters_acked"`
 	VotersPending []string `json:"voters_pending"`
+	// UnusableCertificates says why the certificates in state.json are
+	// not used (8.23 item M4); they stay in the file until an import.
+	UnusableCertificates string `json:"unusable_certificates,omitempty"`
 }
 
 // Status describes the license state as seen by this master.
@@ -1686,6 +1713,9 @@ func (m *Manager) Status() *Status {
 	}
 	if m.trust.IsTest() {
 		s.TrustRoot = "test"
+	}
+	if m.certs.Newest == nil && m.certs.Prev == nil && m.kept.reason != "" {
+		s.UnusableCertificates = m.kept.reason
 	}
 	switch {
 	case reconciling:

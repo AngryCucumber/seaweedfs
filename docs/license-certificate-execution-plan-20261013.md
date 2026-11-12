@@ -1175,6 +1175,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 4 实施（2026-11-12）：** `pushPending` 每 `retryInterval` 向除自己以外的全部成员推送当前状态；推送期间 `rev` 未变时，成功的成员记为已确认，失败或持有其他状态的成员删除确认记录（`ahead` 仍经 `adoptAhead`）。接收方 `ApplySync` 无变化时只走 `ensureDurable`，已落盘则不写。单测 `TestManagerResyncsFollowerThatLostState`（由审查单测改写）：c 按手册第 13 节恢复并带旧序号 `-license.file` 启动，一次推送后持有序号 2 与 32 字节内部令牌、列入 `voters_acked`；c 不可达时一次推送后移出；b 以空目录启动后同样追上；a 下线后 b 当选仍是序号 2。修复前在第一次推送后失败（c 仍是序号 1、令牌 0 字节）。手册第 13 节与 `voters_acked` 一行同步修正。
 
+**方案 5 实施（2026-11-12）：** `load` 对验不过（`parseCertPair` 失败或部署不符）的证书记入 `Manager.kept`（原文与原因），打一条 error 日志后按无证书运行；`persist` 经 `certsToWriteLocked` 在没有可用证书时写回 `kept` 的原文，有了证书（导入、`-license.file`、leader 推送、对账采纳）后自然改写。`stateLocked` 不含 `kept`，原文不推给其他 master。`Status` 新增 `unusable_certificates`（`omitempty`）。单测 `TestManagerKeepsUnusableCertificates`：换信任根后 `NO_LICENSE` 且 `unusable_certificates` 非空、`State()` 不带原文，tick 与写盘后文件仍是原证书；换回原信任根恢复序号 1 与账本；新信任根导入自己的证书后文件被替换。修复前 `unusable_certificates` 为空、证书被抹掉。goraft 多 master 的启动检查不变（仍以 `NODE_LIMIT_EXCEEDED master <n>/0` 退出），手册第 7 节"换钥"写明换根要先用新根证书经 `-license.file` 启动。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）
