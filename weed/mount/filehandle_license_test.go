@@ -1431,3 +1431,57 @@ func TestFlushRefetchesHiddenEntry(t *testing.T) {
 		t.Fatalf("flushed entry: hidden %v, content %q, size %d, read error %v", e.ContentHidden, e.Content, e.Attributes.FileSize, fh.readError())
 	}
 }
+
+// A file truncated without a handle and opened before the filer's event
+// for the download arrives keeps the saved size in the meta cache and in
+// the handle; a mark the filer never answered expires instead of hiding a
+// later download by another client (8.23 item L3).
+func TestTruncateWithoutHandleThenOpen(t *testing.T) {
+	saved := cacheRemoteObject
+	defer func() { cacheRemoteObject = saved }()
+	downloadEvent := &filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: remoteOnlyEntry(), NewEntry: cachedRemoteEntry(1)}}
+	wfs, _ := testFlushWFS(t)
+	ctx := context.Background()
+	if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/d", remoteOnlyEntry())); err != nil {
+		t.Fatal(err)
+	}
+	inode := wfs.inodeToPath.Lookup("/d/a", time.Now().Unix(), false, false, 0, true)
+	cacheRemoteObject = func(*WFS, *filer_pb.CacheRemoteObjectToLocalClusterRequest) (*filer_pb.CacheRemoteObjectToLocalClusterResponse, error) {
+		return &filer_pb.CacheRemoteObjectToLocalClusterResponse{Entry: cachedRemoteEntry(1)}, nil
+	}
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: inode}, Valid: fuse.FATTR_SIZE, Size: 3}}
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("truncate without a handle: %v", code)
+	}
+	fh, code := wfs.AcquireHandle(inode, 0, 0, 0)
+	if code != fuse.OK || fh.GetEntry().GetEntry().Attributes.FileSize != 3 {
+		t.Fatalf("open: %v", code)
+	}
+	if err := wfs.metaCache.ApplyEvent(downloadEvent, wfs.signature); err != nil {
+		t.Fatal(err)
+	}
+	if cached, err := wfs.metaCache.FindEntry(ctx, "/d/a"); err != nil || cached.FileSize != 3 {
+		t.Fatalf("meta cache %+v %v after the download event", cached, err)
+	}
+	if size := fh.GetEntry().GetEntry().Attributes.FileSize; size != 3 {
+		t.Fatalf("handle size %d after the download event", size)
+	}
+	wfs.ReleaseHandle(fh.fh)
+
+	// A mark the filer never answered (the object was cached already).
+	wfs.markRemoteDownload("/d/a", remoteOnlyEntry().RemoteEntry)
+	wfs.remoteDownloadsMu.Lock()
+	d := wfs.remoteDownloads["/d/a"]
+	d.at = time.Now().Add(-2 * remoteDownloadMarkTTL)
+	wfs.remoteDownloads["/d/a"] = d
+	wfs.remoteDownloadsMu.Unlock()
+	if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/d", remoteOnlyEntry())); err != nil {
+		t.Fatal(err)
+	}
+	if err := wfs.metaCache.ApplyEvent(downloadEvent, wfs.signature); err != nil {
+		t.Fatal(err)
+	}
+	if cached, err := wfs.metaCache.FindEntry(ctx, "/d/a"); err != nil || cached.FileSize != 5 {
+		t.Fatalf("an expired mark hid a download by another client: %+v %v", cached, err)
+	}
+}

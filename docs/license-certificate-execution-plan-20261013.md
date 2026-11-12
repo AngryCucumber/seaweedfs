@@ -1184,6 +1184,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 8 实施之一，L2（2026-11-12）：** `maybeRetryRead` 在拿不到重试锁时，若当前失败是 meta cache 带来的隐藏条目（`hidden` 且 `at` 为零，即第一次重取），改为等待正在进行的重取再复核，之后的重取仍是"拿不到锁就失败"。调用方 `readDataByFileHandle` 在取 `entryLock` 之前调用，重取内部取 `entryLock` 写锁不会死锁。`doFlush` 在取句柄独占锁前也调用一次 `maybeRetryRead`，只改大小不读的句柄在续期后 flush 时先取回正文（按截断点裁剪）。单测 `TestFirstHiddenRefetchIsWaitedFor`（两个读者同时首读，第二个等待后也读到 `hello`，只查一次 filer）、`TestFlushRefetchesHiddenEntry`（截断到 3 后直接 flush，条目不再隐藏、正文 `hel`）；修复前第二个读者得到 `CONTENT_HIDDEN`、flush 时条目仍隐藏。
 
+**方案 8 实施之二，L3（2026-11-12）：** `ownMetaEvent` 不再因为文件有打开的句柄就放弃：下载标记只由无句柄的 `cacheRemoteEntry` 写下，此后打开的句柄取的正是 meta cache 里已保存的条目，事件对它同样跳过；经句柄的下载不写标记，仍由 `invalidateHandle` 的 `ownCacheEvent` 处理。标记超过 `remoteDownloadMarkTTL`（1 分钟）即作废删除，不再吞掉别的客户端的缓存事件。单测 `TestTruncateWithoutHandleThenOpen`：无句柄截断到 3、打开、再到达下载事件，meta cache 与句柄都保持 3；过期标记下的下载事件照常生效（大小 5）。修复前 meta cache 被改回 5。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）

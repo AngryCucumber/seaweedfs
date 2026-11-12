@@ -205,19 +205,24 @@ func (wfs *WFS) unmarkRemoteDownload(path util.FullPath) {
 // remote object at this mount's request without an open handle
 // (cacheRemoteEntry): the mount inserts the cached entry itself and may
 // have saved a change on top of it since, so the event must not put the
-// cached entry back (meta_cache.ApplyEvent). Events of files with an open
-// handle are left to invalidateHandle, which orders them with the
-// handle's download (ownCacheEvent).
+// cached entry back (meta_cache.ApplyEvent). A handle opened since took
+// that saved entry from the meta cache, so the event is skipped for it
+// too; downloads made through a handle leave no mark here and are ordered
+// with the handle by invalidateHandle (ownCacheEvent). A mark older than
+// remoteDownloadMarkTTL is dropped: the filer did not announce that
+// download, and the event is someone else's (8.23 item L3).
 func (wfs *WFS) ownMetaEvent(path util.FullPath, oldEntry, newEntry *filer_pb.Entry) bool {
-	if inode, found := wfs.inodeToPath.GetInode(path); found {
-		if _, open := wfs.fhMap.FindFileHandle(inode); open {
-			return false
-		}
-	}
 	wfs.remoteDownloadsMu.Lock()
 	defer wfs.remoteDownloadsMu.Unlock()
 	d, ok := wfs.remoteDownloads[path]
-	if !ok || !isRemoteDownload(d.remote, oldEntry, newEntry) {
+	if !ok {
+		return false
+	}
+	if time.Since(d.at) > remoteDownloadMarkTTL {
+		delete(wfs.remoteDownloads, path)
+		return false
+	}
+	if !isRemoteDownload(d.remote, oldEntry, newEntry) {
 		return false
 	}
 	delete(wfs.remoteDownloads, path)
