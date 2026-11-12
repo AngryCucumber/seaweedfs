@@ -1182,6 +1182,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 7 实施（2026-11-12）：** `UpdateEntry` 在请求不带 `content_hidden` 时经 `licenseKeepsStoredContent`（`filer_license.go`）判定：已存条目有内联正文且无分块，请求无正文、无分块，`FileSize` 等于已存正文长度（且已存条目的 `Size()` 就是正文长度），远端对象相同，则沿用已存正文。不看证书状态。单测 `TestUpdateEntryKeepsContentForOldClient`（拒读态与有效态各一遍）：旧客户端的 chmod 保留 `hello` 并改权限；带新正文、写成分块、截断到 0 都按请求存储。修复前拒读态的 chmod 后正文为空。手册第 3 节第 3 条与第 9 节第 4 步写明客户端与 filer 同批升级、升级期间保持证书有效，并列出旧版 `filer.sync`、`filer.backup`、S3 网关在证书无效时的后果；这些出在客户端，服务端兜不住。
 
+**方案 8 实施之一，L2（2026-11-12）：** `maybeRetryRead` 在拿不到重试锁时，若当前失败是 meta cache 带来的隐藏条目（`hidden` 且 `at` 为零，即第一次重取），改为等待正在进行的重取再复核，之后的重取仍是"拿不到锁就失败"。调用方 `readDataByFileHandle` 在取 `entryLock` 之前调用，重取内部取 `entryLock` 写锁不会死锁。`doFlush` 在取句柄独占锁前也调用一次 `maybeRetryRead`，只改大小不读的句柄在续期后 flush 时先取回正文（按截断点裁剪）。单测 `TestFirstHiddenRefetchIsWaitedFor`（两个读者同时首读，第二个等待后也读到 `hello`，只查一次 filer）、`TestFlushRefetchesHiddenEntry`（截断到 3 后直接 flush，条目不再隐藏、正文 `hel`）；修复前第二个读者得到 `CONTENT_HIDDEN`、flush 时条目仍隐藏。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）

@@ -113,6 +113,12 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 		return fuse.Status(syscall.ENOSPC)
 	}
 
+	// Content hidden in an entry from the meta cache is asked for once
+	// more before the flush: the filer refuses a hidden entry whose size
+	// changed (CONTENT_HIDDEN), and after a renewal it shows the content,
+	// also when nothing read the file on this handle (8.23 item L2).
+	fh.maybeRetryRead()
+
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 

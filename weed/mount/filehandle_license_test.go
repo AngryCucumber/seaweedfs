@@ -1377,3 +1377,57 @@ func TestOpenDuringSlowRead(t *testing.T) {
 		t.Fatalf("counter %d, want 3", fh.counter)
 	}
 }
+
+// After a renewal the meta cache may still hold an entry with hidden
+// content. Two reads that start together both get the content: the second
+// waits for the first one's lookup instead of failing (8.23 item L2).
+func TestFirstHiddenRefetchIsWaitedFor(t *testing.T) {
+	defer func() { lookupEntry = filer_pb.GetEntry }()
+	release, started := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	lookupEntry = func(filer_pb.FilerClient, util.FullPath) (*filer_pb.Entry, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return &filer_pb.Entry{Name: "a", Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}}, nil
+	}
+	wfs := testWFS(t)
+	fh := wfs.testOpen("/d/a", hiddenEntry("a", 5))
+	read := func(out chan<- string) {
+		buf := make([]byte, 8)
+		n, err := readDataByFileHandle(buf, fh, 0)
+		out <- fmt.Sprintf("%q %v", buf[:n], err)
+	}
+	first, second := make(chan string, 1), make(chan string, 1)
+	go read(first)
+	<-started
+	go read(second)
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	want := fmt.Sprintf("%q %v", "hello", nil)
+	if a, b := <-first, <-second; a != want || b != want {
+		t.Fatalf("reads %s and %s, want %s", a, b, want)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d lookups", n)
+	}
+}
+
+// A size change of a file whose content was hidden, flushed without any
+// read, asks the filer again first: after a renewal the flush carries the
+// content cut to the new size instead of being refused (8.23 item L2).
+func TestFlushRefetchesHiddenEntry(t *testing.T) {
+	defer func() { lookupEntry = filer_pb.GetEntry }()
+	lookupEntry = func(filer_pb.FilerClient, util.FullPath) (*filer_pb.Entry, error) {
+		return &filer_pb.Entry{Name: "a", Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}}, nil
+	}
+	wfs := testWFS(t)
+	fh := wfs.testOpen("/d/a", hiddenEntry("a", 5))
+	setSize(t, wfs, fh, 3)
+	wfs.doFlush(fh, 0, 0)
+	e := fh.entry.GetEntry()
+	if e.ContentHidden || string(e.Content) != "hel" || e.Attributes.FileSize != 3 || fh.readError() != nil {
+		t.Fatalf("flushed entry: hidden %v, content %q, size %d, read error %v", e.ContentHidden, e.Content, e.Attributes.FileSize, fh.readError())
+	}
+}

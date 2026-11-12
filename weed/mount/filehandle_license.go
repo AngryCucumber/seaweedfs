@@ -134,7 +134,11 @@ func (fh *FileHandle) hiddenFlushError() error {
 // maybeRetryRead tries to leave the read failure state at most once per
 // readRetryInterval: it resolves the manifest chunks again, or fetches an
 // entry whose content was hidden from the filer again. Only one attempt
-// runs at a time; readers that find one running keep failing.
+// runs at a time; readers that find one running keep failing, except
+// during the first attempt for hidden content: the entry may come from a
+// meta cache older than a renewal, and the attempt is likely to bring the
+// content back, so they wait for it (8.23 item L2). Callers hold no lock
+// of the handle that the attempt takes.
 //
 // The failure f the attempt started from also marks the handle state it
 // belongs to: a truncation to 0 (clearHiddenContent) or a new entry
@@ -146,7 +150,10 @@ func (fh *FileHandle) maybeRetryRead() {
 		return
 	}
 	if !fh.readRetryLock.TryLock() {
-		return
+		if !f.hidden || !f.at.IsZero() {
+			return
+		}
+		fh.readRetryLock.Lock()
 	}
 	defer fh.readRetryLock.Unlock()
 	if f = fh.readFailure.Load(); f == nil || time.Since(f.at) < readRetryInterval {
