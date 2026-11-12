@@ -1271,7 +1271,7 @@ func TestTruncateWithoutHandleKeepsMetaCacheSize(t *testing.T) {
 	saved := cacheRemoteObject
 	defer func() { cacheRemoteObject = saved }()
 	downloadEvent := func() *filer_pb.SubscribeMetadataResponse {
-		return &filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: remoteOnlyEntry(), NewEntry: cachedRemoteEntry(1)}}
+		return &filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: remoteOnlyEntry(), NewEntry: cachedRemoteEntry(1), NewParentPath: "/d"}}
 	}
 	for _, eventFirst := range []bool{false, true} {
 		wfs, stub := testFlushWFS(t)
@@ -1309,7 +1309,7 @@ func TestTruncateWithoutHandleKeepsMetaCacheSize(t *testing.T) {
 		changed := cachedRemoteEntry(1)
 		changed.Attributes.FileSize = 3
 		changed.Attributes.FileMode = 0600
-		if err := wfs.metaCache.ApplyEvent(&filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: cachedRemoteEntry(1), NewEntry: changed}}, wfs.signature); err != nil {
+		if err := wfs.metaCache.ApplyEvent(&filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: cachedRemoteEntry(1), NewEntry: changed, NewParentPath: "/d"}}, wfs.signature); err != nil {
 			t.Fatal(err)
 		}
 		if cached, err = wfs.metaCache.FindEntry(ctx, "/d/a"); err != nil || cached.Mode&0777 != 0600 {
@@ -1439,7 +1439,7 @@ func TestFlushRefetchesHiddenEntry(t *testing.T) {
 func TestTruncateWithoutHandleThenOpen(t *testing.T) {
 	saved := cacheRemoteObject
 	defer func() { cacheRemoteObject = saved }()
-	downloadEvent := &filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: remoteOnlyEntry(), NewEntry: cachedRemoteEntry(1)}}
+	downloadEvent := &filer_pb.SubscribeMetadataResponse{Directory: "/d", EventNotification: &filer_pb.EventNotification{OldEntry: remoteOnlyEntry(), NewEntry: cachedRemoteEntry(1), NewParentPath: "/d"}}
 	wfs, _ := testFlushWFS(t)
 	ctx := context.Background()
 	if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/d", remoteOnlyEntry())); err != nil {

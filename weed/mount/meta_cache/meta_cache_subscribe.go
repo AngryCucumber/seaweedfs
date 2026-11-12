@@ -95,8 +95,11 @@ func (mc *MetaCache) ApplyEvent(resp *filer_pb.SubscribeMetadataResponse, selfSi
 
 	dir := resp.Directory
 	// The mount's own download of a remote object into the cluster
-	// (cacheRemoteEntry) brings nothing it does not already hold.
-	if message.OldEntry != nil && message.NewEntry != nil && message.NewParentPath == "" && mc.ownEventFn != nil &&
+	// (cacheRemoteEntry) brings nothing it does not already hold. The filer
+	// sets NewParentPath on every update (filer.NotifyUpdateEvent), to the
+	// directory itself when the entry stays where it is (plan 8.23 L3).
+	sameDir := message.NewParentPath == "" || message.NewParentPath == dir
+	if message.OldEntry != nil && message.NewEntry != nil && sameDir && mc.ownEventFn != nil &&
 		message.OldEntry.Name == message.NewEntry.Name && mc.ownEventFn(util.NewFullPath(dir, message.NewEntry.Name), message.OldEntry, message.NewEntry) {
 		return nil
 	}
