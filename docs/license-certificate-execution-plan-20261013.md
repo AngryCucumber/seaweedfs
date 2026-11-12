@@ -28,6 +28,8 @@
 
 **第十五轮审核（2026-10-22，方案已定、代码未改）：** 对分支全部授权改动做了会话内审查，确认 12 项，均未改代码：5 项 P2（mount 截断到 0 后非隐藏类读失败残留、5 秒内 `EIO`；filer.backup 的 `backup.` 检查点键不在 `KvGet` 白名单，拒读期间回退到 1970；hashicorp raft 的 `GetConfiguration().Index()` 恒为 0，`RemoveMaster` 的 `MEMBERSHIP_CHANGED` 配置检查失效；对端地址校验的 DNS 解析失败无负缓存；leader 墙钟超前经 `SyncLicense` 推高 follower 水位）与 7 项 P3。逐项方案、提交顺序与两处待确认取舍见 8.22；2026-10-24 外部复核修正了其中方案 1、8、9 的缺陷（见 8.22 末尾）。
 
+**第十六轮审核（2026-11-12）：** 基于 `0580ee981` 确认 14 项：2 项高（共享存储上多个全新 filer 签名不一致、互相回放事件，由 8.22 方案 9 引入；节点额度按自报地址计数，多个 filer 通告同一地址只占 1 个名额）、5 项中（被拒过的全新 filer 准入时退出；mount reopen 卡住整个挂载点；follower 丢状态后同一任期内不再重推；换信任根后 `state.json` 里的证书被抹掉；未升级的客户端清空内联正文）与 7 项低。问题、方案与取舍见 8.23。
+
 本文是实施计划，不是功能已完成声明。第 9 节的取舍已于 2026-10-13 由用户确认（决策 2、4、9 改选备选），证书声明、原因码、线格式常量与源码挂点以 [P0 契约](license-p0-contract-20261013.md) 为准。
 
 ---
@@ -1128,6 +1130,42 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 **方案复核（2026-10-24）：** 外部对本节方案做了对照源码的隔离复现，确认原方案 3 处缺陷，已改入上文：方案 1 的部分截断分支漏了 `noteChunks`，新写入会被时间戳领先的旧分块覆盖（P1，复现 `Write/Flush` 成功但重读得旧内容，补 `noteChunks` 后通过）；方案 9 只延后写标记不能保证重启后一致，第二次引导不删除源端已删的残留条目且订阅起点漏事件（P1，复现已删除文件保留），改为持久化引导切点；方案 8 会把用户以 `-voter=false` 配置的 nonvoter 一并提升（P2，复现 3 voter 变 4 voter），改为只重试待提升集合。复核同时确认正常读热路径无性能问题（守卫微基准约 0.66 ns/op、零分配），未做集群长期压测。
 
 本轮核对无误的部分：七个 volume 数据 RPC 全部守卫，其余 35 个 RPC 不返回 needle 字节；内部令牌只出现在 `fetchWholeChunk`、`ChunkStreamReader`、`StreamContent` 与 filer/volume 之间，用户路径无泄漏；filer 六处隐藏点与 `KvGet` 一致，豁免按清理后的全路径判定；S3 CopyObject 的 403 不会变成对象内容；`Guard.AllowRead` 两次原子读无分配，心跳与 KeepConnected 只在 `state_version` 变化时下发；manager 不跨 RPC 持 `mu`，`persistMu → mu` 无反向获取；mount 锁序一致，写入时间戳单调；Cassandra 的 dirhash 布局、前缀上界与 session 清理正确。HTTP `/license/*` 只有白名单、gRPC `ImportLicense` 无鉴权、`/etc/` 整棵树豁免、master 主机上任意进程可读 `internal_read_key`，计划 1.3 与契约 5.3 均已接受，不计为问题。
+
+### 8.23 第十六轮审核（2026-11-12）
+
+第十六轮审核基于 `0580ee981`，范围是分支相对上游 `5e4696065` 的全部改动（52 个提交、190 个文件），只计授权分支引入或改动的代码。`CGO_ENABLED=0 go build ./...`、macOS 下 `go test -tags "elastic gocdk sqlite ydb rclone" ./...`（47 个包）、改动所在包的 `-race` 与 `go vet` 均通过。确认 14 项：2 项高、5 项中、7 项低；H1、M1、M2 出在 8.22 的修复提交里。审查清单与复现材料（单测、H2 的回环脚本）保存在本机 `dist/audit-r16/`（不入库）。"证书无效时读内容的出口是否还有遗漏"这一方向本轮没有结论，上一次完整核对见 8.22 末段。
+
+| # | 问题 |
+| --- | --- |
+| H1（高） | filer：`76231e9de`（8.22 方案 9）把 `filer.store.id` 推迟到 `FinishBootstrap` 才写。多个 filer 共用一个全新的共享存储（Cassandra、MySQL、Redis）时，后启动者的 `SetStore` 只要落在先启动者的 `SetStore → FinishBootstrap` 之间就各自生成随机签名，库里只留最后写入者的；这个窗口包含等待 master 的时间，按手册 4.1 首次部署时所有 filer 都在窗口里。签名对不上的 filer 把对端当作非共享存储（`meta_aggregator.go:123`），把对端事件回放进同一个库：旧事件覆盖新状态，条目可能指向已回收的分块，直到该 filer 重启。单测复现库里的 `7,v2` 被回放成 `3,v1` |
+| H2（高） | master：节点额度按节点自报的地址计数（`ledger.go:95` 已在账本的地址直接放行，`AdmitNode` 按地址计流）。多台 filer 用相同的 `-ip`、`-port` 通告、各自用 `-ip.bind` 监听真实地址，全部注册成功，账本只有 1 条，`max_filers` 失效；回环实测证书 `max_filers=1` 时两个 filer 的 PUT、GET 都成功，`GET /license` 显示 1/1。volume 走同一机制（数据面地址相同，不加代理不可用）。1.3 与契约 2.4 都没有把它列为已接受边界 |
+| M1（中） | filer：`OnLicenseReject` 在引导开始前就取消了引导上下文（`filer_server.go:163-168`）。全新存储的 filer 先被拒（未导入证书或名额满），之后被准入，带着已取消的上下文进入 `MaybeBootstrapFromOnePeer`，立即返回 "master refused this filer" 并 `Fatalf` 退出，与契约 2.4、5.1 和手册 4.1 的"导入后自动注册"不符。现在正是这次退出让后一个 filer 来不及写签名，碰巧挡住了 H1，两项必须一起修 |
+| M2（中） | mount：`ceb81f639`（8.22 方案 7）让 `AcquireFileHandle`（`filehandle_map.go:54-58`）在持有全局句柄表写锁时无条件取该文件的 `entryLock` 写锁，而读取在整个网络读期间持有 `entryLock` 读锁。再次 open 一个正在慢读的文件，整个挂载点的 Read、Write、Flush、Release、GetAttr、Lookup 与元数据订阅都等到这次读结束；证书有效时也会发生。单测：分块读 2 秒时同一 inode 的 open 等 1.80 秒，另一个内联文件的 Read 等 1.60 秒，换回 3.84 的实现后小于 0.5 秒 |
+| M3（中） | master：`pushPending`（`manager.go:992-1037`）只推未确认的成员，确认记录只在换任期时清空。follower 确认后丢了 `<mdir>/license`（按手册第 13 节恢复而 `-license.file` 仍是旧证书，或 hashicorp 成员带空状态启动），leader 在同一任期内不再推送，它没有内部读令牌，`voters_acked`（`:1713`）仍把它算作已确认；两台 follower 先后如此、之后切主，集群证书回到旧序号 |
+| M4（中） | master：`loadState` 对 `state.json` 里验不过的证书（`manager.go:282-290`）只打一条 error 日志后继续，第一次 `tick`（`:451`）按内存状态重写文件，证书从磁盘消失；换回原二进制后是 `NO_LICENSE`。触发：换上信任根不同的二进制，其中"测试根 → 生产根"是发布必经的一步 |
+| M5（中） | filer：`UpdateEntry` 只在来者带 `content_hidden` 时走合并（`filer_grpc_server.go:193`）。混版本且证书无效时，旧版 `weed mount` 对内联文件 chmod、touch、setfattr 会把正文永久清空（读出全零）；旧版 `filer.sync`、`filer.backup` 复制出空正文且偏移照常推进，旧版 S3 网关的 CopyObject 把 403 写成对象内容。手册没有要求客户端与 filer 同批升级 |
+| L1（低） | `0c7389eda` 给整块读取加的 `io.LimitReader`（`http_global_client_util.go:355`）读满后自己返回 EOF，gzip 的最后一次读被跳过：解压后的大小是 64 KiB 整数倍时（默认 4 MiB 块正好命中）不再校验 gzip 尾部 CRC，证书有效时也一样；volume 侧仍有 needle CRC |
+| L2（低） | mount：续期后 meta cache 里残留的隐藏条目在证书已有效时仍会 `EIO`：两个进程同时首读同一文件，一个去重取，另一个直接失败；只改大小不读（`ftruncate` 后 close）时 flush 被 `CONTENT_HIDDEN` 拒绝，直到有人读一次 |
+| L3（低） | mount：无句柄截断远端文件的下载标记（`filehandle_read.go:211`）不判断过期；下载事件到达前文件恰好被 open 时截断可能丢失，残留的标记之后吞掉一次别的客户端的缓存事件（可自愈）。窗口是毫秒级 |
+| L4（低） | master：待提升的 nonvoter 不可达期间，提升重试几乎一直占着操作锁（`manager.go:488`、`:1385`），幂等导入平均等 4.55 秒、最长 4.75 秒，移除 master、对账同样排队；只是延迟，不死锁 |
+| L5（低） | `-license.file` 的两个运维陷阱，手册没写：证书过期后无法按手册第 13 节恢复或替换一台 master，必须先拿到续期证书；文件留在启动参数里就必须一直可读，即使 `state.json` 已有更高序号（`manager.go:298-314`） |
+| L6（低） | `state.json` 读有 64 MiB 上限（`master_state.go:21`），写没有（`:63`）；每条账本约 154 字节，约 43 万条后该 master 重启会拒绝启动，只在额度极大的证书下可达 |
+| L7（低） | 文档：非桶路径下已隐藏的内联文件 rename 到 `/etc/` 后即可读出正文（单测复现）；1.3 只写了"能写 `/etc/` 的人可存取小文件"，同属已接受边界，表述要写准确 |
+
+另记两项性能观察，不计为问题：有效态 filer gRPC `LookupDirectoryEntry` 每次拼路径（`filer_grpc_server.go:37`），+72 ns、+1 次分配，字面上违反 4.6"有效态零分配"，整个 handler 约 850 ns；EC 卷远端分片读在有效态也附带内部令牌（`store_ec.go:315`），+109 ns、+7 次分配，不在 4.6 清单里。
+
+方案（每项独立提交，带回归测试；审查单测改写成断言修好后行为的正式测试，在修复前的代码上先失败）：
+
+1. **H1 + M1：签名在 `SetStore` 立即落库，"引导未完成"只看切点键；引导上下文在准入后才创建。** `SetStore` 遇到全新存储时先写 `filer.bootstrap.since`（切点取当时时间减 `LogFlushInterval`），再写 `filer.store.id`；`isFresh` 改为"切点键存在"。顺序不能反：先写签名再写切点，中间重启会让空库被当作完整的库（8.22 方案 9 修掉的问题）。切点因此提前到等待 master 之前，只会多回放一些事件，仍受 `checkBootstrapLogCoverage` 约束。共享库上后启动的 filer 读到"切点 + 签名"，加载同一个签名，也认为引导未完成；`MaybeBootstrapFromOnePeer` 因此跳过签名与自己相同的对端（同一个库，没有东西可复制），否则会把对端的快照写回共享库。进入 `AggregateFromPeers` 前再读一次 `filer.store.id`，与内存签名不同时采用库里的值并告警，把上游原有的"两个 filer 在同一毫秒写签名"的窗口也关掉（此前 filer 尚未对外服务，没有以旧签名记过事件）。M1：引导上下文改为在 `ListExistingPeerUpdates` 返回（已准入、收到首帧）之后创建，`OnLicenseReject` 经原子指针取当前引导的 cancel，引导开始前的拒绝只记日志。
+2. **M2：reopen 不取 `entryLock`。** `AcquireFileHandle` 只在句柄的 entry 指针与传入的不同时才换 entry，并在释放句柄表锁之后取 `entryLock`。已有句柄时 `maybeReadEntry` 返回的就是句柄自己的 entry 指针（`LockedEntry` 有自己的锁，与 `entryLock` 无关），reopen 因此不再等在途读取；`counter++` 已在表锁内完成，句柄不会在其间被释放。
+3. **L1：读满后让 gzip 读到流尾。** 读满 size 后若是 gzip，把剩余部分读进 `io.Discard`，尾部 CRC 照常校验。不采用"读满后再读一次并要求 EOF"：`LimitReader` 正是为原地截断后 needle 比 size 长的分块加的，那样会把截断过的分块读坏。非 gzip 不变。
+4. **M3：每个周期向全部成员推送。** `pushPending` 每 5 秒向全部成员推一次，接收方无变化时只做 `ensureDurable` 不写盘；推送失败或对端持有其他状态时清掉它的确认记录，`voters_acked` 反映最近一次推送的结果。代价是每 5 秒 n−1 个携带证书原文的 `SyncLicense`。手册第 13 节同步修正。不采用"对端重连时清确认"：hashicorp 成员带空状态启动不一定表现为重连。
+5. **M4：验不过的证书保留原文。** 内存按无证书运行，`state.json` 原样写回原来的 `newest`、`prev`，直到一次成功的导入（或 `-license.file`、leader 推送）替换它们；保留的原文不推给其他 master。启动 error 日志与 `GET /license` 说明原因。不采用"拒绝启动"：会堵住"测试根 → 生产根"的升级。手册第 7 节"换钥"补说明。
+6. **H2：节点上报实例 id，同一地址只容一个存活实例。** 节点进程启动时生成一个实例 id（进程内共享，`weed server` 的 volume 与 filer 类型不同、各占一项），随 filer 的 `KeepConnectedRequest` 与 volume 的 `Heartbeat` 上报（`master.proto` 新增字段）。master 记录每个地址当前存活流的实例 id：同一地址已有存活流而实例 id 不同时拒绝，走既有的 `NODE_LIMIT_EXCEEDED` 拒绝路径（消息注明该地址已被另一个实例注册），节点按既有循环重试；节点侧无需新原因码。节点重启时，旧流在 master 发现前（进程退出时立即断开，主机宕机时 gRPC keepalive 约 30 秒）会被拒几次，之后注册成功。不带实例 id 的旧版节点（S14 混部）按空 id 处理：空对空放行（旧行为），空对非空拒绝；旧版节点本来就不执行读守卫，不扩大边界。实例 id 也是自报的，伪造它需要改二进制，与 1.3"替换二进制不能完全防住"一致，补进 1.3。不采用"另占名额"：额度满时与拒绝无异，未满时会让同一地址在账本里出现多条。
+7. **M5：手册要求同批升级，filer 兜底一种不自洽的更新。** 手册升级一节写明所有 gRPC 客户端（`weed mount`、`filer.sync`、`filer.backup`、`weed s3`、非共享存储的 filer）与 filer 同批升级、升级期间保持证书有效。`UpdateEntry` 收到不带 `content_hidden`、正文为空、无分块、无远端对象、大小等于已存内联正文长度的更新时，按纯元数据更新保留已存正文。这种组合对内联文件本身不自洽（读出全零），不会误伤正常写入；不限定拒读态，因为旧客户端可能在拒读态取到条目、续期后才回写。旧版 `filer.sync`、`filer.backup` 与 S3 网关的问题出在客户端，只能靠文档。
+8. **L2–L7。** L2：meta cache 带来的隐藏条目首读时，后来的读者等待正在进行的重取而不是直接失败；flush 遇到隐藏条目先同步重取一次。L3：下载标记带时间，过期作废。L4：提升重试不在操作锁内等 RPC 超时。L5、L7：手册与 1.3 补说明。L6：写入前按读上限检查序列化后的大小，超过则本次写入失败并报错，不留下重启读不回来的文件。
+
+取舍（2026-11-12）：用户确认 H2 修复，不记为已接受边界；M4 选"保留原文"、M5 加服务端兜底，按审查建议执行。H2 新增一个 proto 字段与一种拒绝情形（契约 2.4 修订）；M5 的兜底改变上游 `UpdateEntry` 对上述不自洽更新的处理。
 
 ---
 
