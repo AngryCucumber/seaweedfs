@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -249,4 +250,31 @@ func (fs *FilerServer) licenseKvGetCheck(ctx context.Context, key []byte) (offse
 func (fs *FilerServer) licenseKvDenied(snap *license.Snapshot) error {
 	licenseNoteDenied(fs.license, snap, "filer", licensePathFilerGrpc)
 	return status.Error(codes.PermissionDenied, "license: "+string(snap.Reason(fs.license.Guard().Now())))
+}
+
+// bootstrapGate stops the bootstrap of a fresh filer when the master
+// refuses this filer while it runs: the internal read token the peer's
+// hidden content waits for will not come. Refusals before the bootstrap
+// starts do not count: a fresh filer refused before it is admitted (no
+// license yet, quota full) waits for the master and bootstraps once
+// admitted (8.23 item M1).
+type bootstrapGate struct {
+	abort atomic.Pointer[context.CancelCauseFunc]
+}
+
+// start returns the context of a bootstrap; done ends it.
+func (g *bootstrapGate) start() (ctx context.Context, done func()) {
+	ctx, abort := context.WithCancelCause(context.Background())
+	g.abort.Store(&abort)
+	return ctx, func() {
+		g.abort.CompareAndSwap(&abort, nil)
+		abort(nil)
+	}
+}
+
+// refuse stops the running bootstrap, if any, with cause.
+func (g *bootstrapGate) refuse(cause error) {
+	if abort := g.abort.Load(); abort != nil {
+		(*abort)(cause)
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // bootstrapPeer is a filer stub for the bootstrap: a namespace to copy,
@@ -35,6 +36,9 @@ type bootstrapPeer struct {
 	events   []*filer_pb.SubscribeMetadataResponse
 	sinceNs  []int64
 	bfsCalls atomic.Int32
+	// signature is the peer's store signature; 0 gives 424242, a store of
+	// its own.
+	signature int32
 }
 
 func (p *bootstrapPeer) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataRequest, stream filer_pb.SeaweedFiler_TraverseBfsMetadataServer) error {
@@ -71,8 +75,13 @@ func (p *bootstrapPeer) ListEntries(req *filer_pb.ListEntriesRequest, stream fil
 }
 
 // GetFilerConfiguration gives the peer's store signature, which the
-// aggregator reads before following it.
+// bootstrap and the aggregator read before copying or following it.
 func (p *bootstrapPeer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.signature != 0 {
+		return &filer_pb.GetFilerConfigurationResponse{Signature: p.signature}, nil
+	}
 	return &filer_pb.GetFilerConfigurationResponse{Signature: 424242}, nil
 }
 
@@ -122,9 +131,10 @@ func newBootstrapFiler(t *testing.T, store filer.FilerStore) (*filer.Filer, bool
 	return f, f.SetStore(store)
 }
 
-// A fresh store keeps no signature until its bootstrap completes, remembers
-// the bootstrap cut of an unfinished attempt, and the copy from the peer
-// stops after the retry limit or when the master refuses this filer.
+// A fresh store gets its bootstrap cut and signature at once and stays
+// fresh until its bootstrap completes, remembers the bootstrap cut of an
+// unfinished attempt, and the copy from the peer stops after the retry
+// limit or when the master refuses this filer.
 func TestBootstrapFreshStoreUntilFinished(t *testing.T) {
 	savedInterval, savedLimit := filer.BootstrapRetryInterval, filer.BootstrapRetryLimit
 	filer.BootstrapRetryInterval, filer.BootstrapRetryLimit = 20*time.Millisecond, 100*time.Millisecond
@@ -138,18 +148,20 @@ func TestBootstrapFreshStoreUntilFinished(t *testing.T) {
 	self := pb.ServerAddress("127.0.0.1:8888")
 	ctx := context.Background()
 
+	before := time.Now().Add(-filer.LogFlushInterval)
 	f, fresh := newBootstrapFiler(t, store)
 	if !fresh {
 		t.Fatal("new store is not fresh")
 	}
-	if _, err := store.KvGet(ctx, []byte(filer.FilerStoreId)); err != filer.ErrKvNotFound {
-		t.Fatalf("signature written before the bootstrap: %v", err)
+	if v, err := store.KvGet(ctx, []byte(filer.FilerStoreId)); err != nil || int32(util.BytesToUint32(v)) != f.Signature {
+		t.Fatalf("signature not written at once: %x %v, want %d", v, err, f.Signature)
 	}
-	cut := time.Unix(0, time.Now().Add(-time.Hour).UnixNano())
-	since, err := f.BootstrapSince(cut)
-	if err != nil || !since.Equal(cut) {
+	// SetStore persisted the cut; a later call keeps it.
+	since, err := f.BootstrapSince(time.Now())
+	if err != nil || since.Before(before) || since.After(time.Now().Add(-filer.LogFlushInterval)) {
 		t.Fatalf("first cut %v %v", since, err)
 	}
+	cut := since
 
 	// The peer hides content: retries, then gives up.
 	peer.mu.Lock()
@@ -176,10 +188,10 @@ func TestBootstrapFreshStoreUntilFinished(t *testing.T) {
 		t.Fatalf("refused: %v", err)
 	}
 
-	// A restart finds the store fresh, with the same cut.
+	// A restart finds the store fresh, with the same cut and signature.
 	f2, fresh := newBootstrapFiler(t, store)
-	if !fresh {
-		t.Fatal("store initialized although the bootstrap did not finish")
+	if !fresh || f2.Signature != f.Signature {
+		t.Fatalf("restart: fresh %v, signature %d want %d", fresh, f2.Signature, f.Signature)
 	}
 	since2, err := f2.BootstrapSince(time.Now())
 	if err != nil || !since2.Equal(cut) {
@@ -228,11 +240,11 @@ func TestBootstrapReplaysFromCut(t *testing.T) {
 	nodes := []*master_pb.ClusterNodeUpdate{{Address: string(peerAddr), CreatedAtNs: 1, IsAdd: true}}
 	self := pb.ServerAddress("127.0.0.1:8888")
 	ctx := context.Background()
-	cut := time.Unix(0, time.Now().Add(-time.Minute).UnixNano())
 
 	// The first attempt copied /d/x and did not finish.
 	f, _ := newBootstrapFiler(t, store)
-	if _, err := f.BootstrapSince(cut); err != nil {
+	cut, err := f.BootstrapSince(time.Now())
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Store.InsertEntry(ctx, &filer.Entry{FullPath: "/d", Attr: filer.Attr{Mode: 0755 | os.ModeDir}}); err != nil {
@@ -293,5 +305,136 @@ func TestBootstrapReplaysFromCut(t *testing.T) {
 	}
 	if e, err := f2.FindEntry(ctx, "/d/y"); err != nil || string(e.Content) != "y" {
 		t.Fatalf("/d/y %+v %v", e, err)
+	}
+}
+
+// Filers that start on one fresh shared store before the first finished
+// its bootstrap load the first one's signature (8.23 item H1): they treat
+// each other as one store, neither copies the other's namespace into it,
+// and the events of one are not replayed over what another wrote.
+func TestSharedStoreFreshFilersShareSignature(t *testing.T) {
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	a, freshA := newBootstrapFiler(t, store)
+	b, freshB := newBootstrapFiler(t, store) // a still waits for the master
+	if !freshA || !freshB {
+		t.Fatalf("fresh %v %v: both bootstraps are unfinished", freshA, freshB)
+	}
+	if a.Signature != b.Signature {
+		t.Fatalf("signatures %d and %d on one store", a.Signature, b.Signature)
+	}
+	sinceA, _ := a.BootstrapSince(time.Now())
+	sinceB, _ := b.BootstrapSince(time.Now())
+	if !sinceA.Equal(sinceB) {
+		t.Fatalf("cuts %v and %v", sinceA, sinceB)
+	}
+
+	// The peer stands for a: same store signature.
+	peer, peerAddr := startBootstrapPeer(t)
+	nodes := []*master_pb.ClusterNodeUpdate{{Address: string(peerAddr), CreatedAtNs: 1, IsAdd: true}}
+	self := pb.ServerAddress("127.0.0.1:8888")
+	peer.mu.Lock()
+	peer.signature = a.Signature
+	peer.entries = []*filer_pb.TraverseBfsMetadataResponse{
+		{Directory: "/", Entry: &filer_pb.Entry{Name: "d", IsDirectory: true}},
+		{Directory: "/d", Entry: &filer_pb.Entry{Name: "old", Content: []byte("old")}},
+	}
+	peer.mu.Unlock()
+	if err := b.MaybeBootstrapFromOnePeer(ctx, self, nodes, sinceB); err != nil {
+		t.Fatal(err)
+	}
+	if n := peer.bfsCalls.Load(); n != 0 {
+		t.Fatalf("copied the namespace of a filer on the same store (%d traversals)", n)
+	}
+	for _, f := range []*filer.Filer{a, b} {
+		if err := f.FinishBootstrap(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if v, err := store.KvGet(ctx, []byte(filer.FilerStoreId)); err != nil || int32(util.BytesToUint32(v)) != a.Signature {
+		t.Fatalf("stored signature %x %v, want %d", v, err, a.Signature)
+	}
+
+	// a stored v1 and logged it; b then wrote v2. Following a, b must not
+	// replay v1 into the store.
+	if err := b.Store.InsertEntry(ctx, &filer.Entry{FullPath: "/d/x", Attr: filer.Attr{Mode: 0644}, Chunks: []*filer_pb.FileChunk{{FileId: "7,v2", Size: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now().Add(-time.Minute)
+	peer.mu.Lock()
+	peer.events = []*filer_pb.SubscribeMetadataResponse{
+		{Directory: "/d", TsNs: start.UnixNano() + 1000, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "x", Chunks: []*filer_pb.FileChunk{{FileId: "3,v1", Size: 1}}, Attributes: &filer_pb.FuseAttributes{FileMode: 0644}}}},
+	}
+	peer.mu.Unlock()
+	if err := b.AdoptStoredSignature(); err != nil {
+		t.Fatal(err)
+	}
+	b.AggregateFromPeers(self, nodes, start)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		peer.mu.Lock()
+		subscribed := len(peer.sinceNs) > 0
+		peer.mu.Unlock()
+		if subscribed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never subscribed to the peer")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if e, err := b.FindEntry(ctx, "/d/x"); err != nil || len(e.Chunks) != 1 || e.Chunks[0].FileId != "7,v2" {
+		t.Fatalf("/d/x after following a filer on the same store: %+v %v", e, err)
+	}
+}
+
+// Two filers that both found the store without a signature and wrote their
+// own end up with the stored one before they follow their peers.
+func TestAdoptStoredSignature(t *testing.T) {
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := newBootstrapFiler(t, store)
+	other := make([]byte, 4)
+	util.Uint32toBytes(other, uint32(a.Signature+1))
+	if err := store.KvPut(context.Background(), []byte(filer.FilerStoreId), other); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AdoptStoredSignature(); err != nil {
+		t.Fatal(err)
+	}
+	if want := int32(util.BytesToUint32(other)); a.Signature != want {
+		t.Fatalf("signature %d, want the stored %d", a.Signature, want)
+	}
+}
+
+// A store whose bootstrap an earlier version left unfinished (cut, no
+// signature) stays fresh with its cut and gets a signature.
+func TestSetStoreResumesCutWithoutSignature(t *testing.T) {
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cut := time.Unix(0, time.Now().Add(-time.Hour).UnixNano())
+	v := make([]byte, 8)
+	util.Uint64toBytes(v, uint64(cut.UnixNano()))
+	if err := store.KvPut(ctx, []byte(filer.FilerBootstrapSince), v); err != nil {
+		t.Fatal(err)
+	}
+	f, fresh := newBootstrapFiler(t, store)
+	if !fresh {
+		t.Fatal("not fresh")
+	}
+	if since, err := f.BootstrapSince(time.Now()); err != nil || !since.Equal(cut) {
+		t.Fatalf("cut %v %v, want %v", since, err, cut)
+	}
+	if id, err := store.KvGet(ctx, []byte(filer.FilerStoreId)); err != nil || int32(util.BytesToUint32(id)) != f.Signature {
+		t.Fatalf("signature %x %v", id, err)
 	}
 }

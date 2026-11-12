@@ -158,14 +158,13 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs.filer.Cipher = option.Cipher
 	fs.license = newLicenseNode(option.DefaultStoreDir)
 	fs.filer.MasterClient.OnLicenseUpdate = fs.applyLicenseUpdate
-	// A bootstrap waiting for the internal read token stops when the
-	// master refuses this filer: the token will not come.
-	bootstrapCtx, abortBootstrap := context.WithCancelCause(context.Background())
+	var bootstrap bootstrapGate
 	fs.filer.MasterClient.OnLicenseReject = func(message string) {
+		message = strings.TrimPrefix(message, "license: ")
 		if fs.license.Reject() {
-			glog.Errorf("license: master refused this filer: %s; reads are denied until it registers", strings.TrimPrefix(message, "license: "))
+			glog.Errorf("license: master refused this filer: %s; reads are denied until it registers", message)
 		}
-		abortBootstrap(fmt.Errorf("master refused this filer: %s", strings.TrimPrefix(message, "license: ")))
+		bootstrap.refuse(fmt.Errorf("master refused this filer: %s", message))
 	}
 	if option.SaveToFilerLimit > 0 {
 		glog.Warningf("license: -saveToFilerLimit=%d stores small files inline in the filer store; their content is hidden from metadata reads while the license denies reads", option.SaveToFilerLimit)
@@ -213,21 +212,22 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		readonlyMux.HandleFunc("/", fs.filerGuard.WhiteList(fs.readonlyFilerHandler))
 	}
 
+	// Returns once the master admitted this filer.
 	existingNodes := fs.filer.ListExistingPeerUpdates(context.Background())
 	startFromTime := time.Now().Add(-filer.LogFlushInterval)
 	if isFresh {
-		// The cut of an earlier, unfinished bootstrap is kept: the copy
-		// resumes from the peer as it is now and the events from the cut
-		// bring every change since, deletions included.
+		// The cut SetStore or an earlier, unfinished bootstrap persisted is
+		// kept: the copy resumes from the peer as it is now and the events
+		// from the cut bring every change since, deletions included.
 		since, err := fs.filer.BootstrapSince(startFromTime)
 		if err != nil {
 			glog.Fatalf("%s bootstrap: %v", option.Host, err)
 		}
-		if !since.Equal(startFromTime) {
-			glog.V(0).Infof("%s resumes an earlier bootstrap cut at %v", option.Host, since)
-		}
-		glog.V(0).Infof("%s bootstrap from peers %+v", option.Host, existingNodes)
-		if err := fs.filer.MaybeBootstrapFromOnePeer(bootstrapCtx, option.Host, existingNodes, since); err != nil {
+		glog.V(0).Infof("%s bootstrap from peers %+v, cut at %v", option.Host, existingNodes, since)
+		bootstrapCtx, done := bootstrap.start()
+		err = fs.filer.MaybeBootstrapFromOnePeer(bootstrapCtx, option.Host, existingNodes, since)
+		done()
+		if err != nil {
 			glog.Fatalf("%s bootstrap from %+v: %v", option.Host, existingNodes, err)
 		}
 		if err := fs.filer.FinishBootstrap(); err != nil {
@@ -235,7 +235,9 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		}
 		startFromTime = since
 	}
-	abortBootstrap(nil)
+	if err := fs.filer.AdoptStoredSignature(); err != nil {
+		glog.Fatalf("%s: %v", option.Host, err)
+	}
 	fs.filer.AggregateFromPeers(option.Host, existingNodes, startFromTime)
 
 	fs.filer.LoadFilerConf()

@@ -3,6 +3,8 @@ package weed_server
 import (
 	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -334,5 +336,29 @@ func TestLicenseMergeHiddenRemote(t *testing.T) {
 	got, err := testFiler.FindEntry(ctx, "/d/r")
 	if err != nil || !proto.Equal(got.Remote, remote) || got.Mode&0777 != 0600 {
 		t.Fatalf("stored %+v, %v", got, err)
+	}
+}
+
+// A fresh filer refused before it is admitted bootstraps once admitted; a
+// refusal while the bootstrap runs stops it with the cause, and one after
+// it ended changes nothing (8.23 item M1).
+func TestBootstrapGate(t *testing.T) {
+	var g bootstrapGate
+	g.refuse(errors.New("master refused this filer: NODE_LIMIT_EXCEEDED filer 2/2"))
+	ctx, done := g.start()
+	if ctx.Err() != nil {
+		t.Fatalf("a refusal before the bootstrap stopped it: %v", context.Cause(ctx))
+	}
+	g.refuse(errors.New("master refused this filer: NODE_LIMIT_EXCEEDED filer 3/2"))
+	if cause := context.Cause(ctx); cause == nil || !strings.Contains(cause.Error(), "3/2") {
+		t.Fatalf("a refusal while the bootstrap runs: %v", cause)
+	}
+	done()
+
+	ctx, done = g.start()
+	done()
+	g.refuse(errors.New("later"))
+	if cause := context.Cause(ctx); cause != context.Canceled {
+		t.Fatalf("a refusal after the bootstrap: %v", cause)
 	}
 }

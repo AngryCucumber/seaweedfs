@@ -119,7 +119,7 @@ v4 处理：只在只读 HTTP 接口（M1）隐藏，gRPC 面列为边界。部�
 - **配置不受影响：** `/etc/` 全部条目与 `/topics/` 下的 `topic.conf`、`*.offset` 豁免，IAM、熔断、filer.conf、远端映射、MQ 配置照常经 gRPC 读取。
 - **回写不丢正文：** `filer.proto` 的 `Entry` 加 `content_hidden = 13`。隐藏时出站副本 `Content` 置空并置标志；`CreateEntry/UpdateEntry` 收到带标志、正文为空且 chunks 与 `FileSize` 未变的条目时保留已有正文（S3 标签、`touch`、mount chmod/xattr/硬链接），无法确定字节的返回 `license: CONTENT_HIDDEN`，存储与事件日志里标志恒为 false。
 - **不返回伪造数据：** mount 对隐藏条目返回 `EIO` 并按 1.6 的节流重取；`ReadEntry`/`ReadInsideFiler`、`fs.cat`、`filer.cat` 报错而不是补零；`filer.sync`/`backup`/`meta.backup`/`remote.sync`/`remote.gateway` 经订阅选项 `FailOnHiddenContent` 停在事件处，`fs.meta.save`/`notify` 报错。
-- **filer 之间不隐藏：** 元数据聚合订阅（含自身）与新 filer 引导携带内部令牌；Replay 与引导遇到隐藏条目报错重试，不入库。引导的重试最多 5 分钟，master 拒绝本 filer 时立即失败；`filer.store.id` 在引导成功后才写入，引导切点 `filer.bootstrap.since` 先持久化、成功后删除，重启后从同一切点继续；对端日志已不覆盖切点时明确失败（2026-10-25 修订，8.22 方案 9）。
+- **filer 之间不隐藏：** 元数据聚合订阅（含自身）与新 filer 引导携带内部令牌；Replay 与引导遇到隐藏条目报错重试，不入库。引导的重试最多 5 分钟，引导进行中 master 拒绝本 filer 时立即失败（引导开始前的拒绝不算，被准入后照常引导）；全新存储在 `SetStore` 时先持久化引导切点 `filer.bootstrap.since`、再写 `filer.store.id`，存储在切点删除（引导成功）前都算未完成，重启后从同一切点继续；与本 filer 签名相同的对端是同一个共享存储，不复制；对端日志已不覆盖切点时明确失败（2026-10-25 修订，8.22 方案 9；2026-11-12 再修订，8.23 H1、M1）。
 - **`KvGet` 旁路：** 拒读态只放行 `Meta`、`sync.`、`backup.`、`remote.sync.` 前缀的同步偏移键（`backup.` 为 2026-10-25 补入，8.22 方案 2）。
 
 ### 1.6 独立 mount 对 manifest 文件的错误传播（v5 新增）
@@ -1166,6 +1166,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 8. **L2–L7。** L2：meta cache 带来的隐藏条目首读时，后来的读者等待正在进行的重取而不是直接失败；flush 遇到隐藏条目先同步重取一次。L3：下载标记带时间，过期作废。L4：提升重试不在操作锁内等 RPC 超时。L5、L7：手册与 1.3 补说明。L6：写入前按读上限检查序列化后的大小，超过则本次写入失败并报错，不留下重启读不回来的文件。
 
 取舍（2026-11-12）：用户确认 H2 修复，不记为已接受边界；M4 选"保留原文"、M5 加服务端兜底，按审查建议执行。H2 新增一个 proto 字段与一种拒绝情形（契约 2.4 修订）；M5 的兜底改变上游 `UpdateEntry` 对上述不自洽更新的处理。
+
+**方案 1 实施（2026-11-12）：** `filer.go` 的 `setOrLoadFilerStoreSignature`：没有签名时先经 `BootstrapSince(now − LogFlushInterval)` 写切点、再生成并写签名，返回 fresh；已有签名时加载，切点键存在（且非空）也返回 fresh。`FinishBootstrap` 只删切点。`MaybeBootstrapFromOnePeer` 先经 `GetFilerConfiguration` 取对端签名，与自己相同时记日志后返回 nil，不做 BFS。新增 `AdoptStoredSignature`，`filer_server.go` 在 `AggregateFromPeers` 前调用（fresh 与否都调用）。M1：引导上下文封装为 `bootstrapGate`（`filer_license.go`），`start` 在 `ListExistingPeerUpdates` 返回后创建上下文并登记 cancel，`done` 撤销登记；`OnLicenseReject` 只取消登记中的那一个。残余：从收到首帧到 `start` 之间（一次 `ListClusterNodes`）到达的拒绝不会立即中止引导，引导按 5 分钟上限失败。单测：`TestSharedStoreFreshFilersShareSignature`（两个 filer 在同一全新存储上签名相同、切点相同，跟随签名相同的对端不 BFS、不回放旧事件）、`TestAdoptStoredSignature`、`TestSetStoreResumesCutWithoutSignature`（旧版本留下"有切点无签名"的存储）、`TestBootstrapGate`；`TestBootstrapFreshStoreUntilFinished` 与 `TestBootstrapReplaysFromCut` 改为签名立即落库、切点取自 `SetStore`。前四个在修复前的代码上失败。
 
 ---
 

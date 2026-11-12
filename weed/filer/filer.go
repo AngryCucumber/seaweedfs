@@ -90,6 +90,10 @@ func NewFiler(masters pb.ServerDiscovery, grpcDialOption grpc.DialOption, filerH
 // every change after the cut, so a copy interrupted and resumed later, or
 // repeated after a restart, still ends complete once the events are
 // replayed. The peer must still hold its persisted log from since on.
+//
+// A peer with this filer's store signature shares the store: there is
+// nothing to copy, and copying its namespace would write an older snapshot
+// over what other filers write meanwhile (8.23 item H1).
 func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, since time.Time) (err error) {
 	if len(existingNodes) == 0 {
 		return
@@ -106,7 +110,16 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 
 	deadline := time.Now().Add(BootstrapRetryLimit)
 	for {
+		shared := false
 		err = pb.WithFilerClient(false, f.UniqueFilerId, pb.ServerAddress(earliestNode.Address), f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+			conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
+			if err != nil {
+				return fmt.Errorf("read the peer's store signature: %v", err)
+			}
+			if conf.Signature == f.Signature {
+				shared = true
+				return nil
+			}
 			if err := checkBootstrapLogCoverage(ctx, client, since); err != nil {
 				return err
 			}
@@ -119,6 +132,10 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 		})
 		if ctx.Err() != nil {
 			return fmt.Errorf("bootstrap from %v stopped: %w", earliestNode.Address, context.Cause(ctx))
+		}
+		if shared {
+			glog.V(0).Infof("bootstrap: %v shares this filer's store (%s %d), nothing to copy", earliestNode.Address, FilerStoreId, f.Signature)
+			return nil
 		}
 		if !errors.Is(err, filer_pb.ErrContentHidden) {
 			return err
@@ -144,13 +161,14 @@ var (
 )
 
 // FilerBootstrapSince is the store key holding the bootstrap cut of a store
-// whose bootstrap has not completed (unix nanoseconds).
+// whose bootstrap has not completed (unix nanoseconds). While it is there
+// the store is fresh (SetStore).
 const FilerBootstrapSince = "filer.bootstrap.since"
 
-// BootstrapSince returns the bootstrap cut of this store: the one an
-// earlier, unfinished bootstrap persisted, or startFrom, persisted now.
-// The metadata subscriptions start from it (AggregateFromPeers) so that
-// nothing between the first attempt and the completed copy is missed.
+// BootstrapSince returns the bootstrap cut of this store: the one SetStore
+// or an earlier, unfinished bootstrap persisted, or startFrom, persisted
+// now. The metadata subscriptions start from it (AggregateFromPeers) so
+// that nothing between the first attempt and the completed copy is missed.
 func (f *Filer) BootstrapSince(startFrom time.Time) (time.Time, error) {
 	ctx := context.Background()
 	value, err := f.Store.KvGet(ctx, []byte(FilerBootstrapSince))
@@ -170,15 +188,15 @@ func (f *Filer) BootstrapSince(startFrom time.Time) (time.Time, error) {
 	return startFrom, nil
 }
 
-// FinishBootstrap marks the store initialized: the bootstrap cut is dropped
-// and the store signature written (SetStore generated it). Until then a
-// restart finds the store fresh and bootstraps again from the same cut.
+// FinishBootstrap marks the store initialized by dropping the bootstrap
+// cut. Until then a restart finds the store fresh and bootstraps again from
+// the same cut.
 func (f *Filer) FinishBootstrap() error {
 	ctx := context.Background()
 	if err := f.Store.KvDelete(ctx, []byte(FilerBootstrapSince)); err != nil && err != ErrKvNotFound {
 		return fmt.Errorf("delete %s: %v", FilerBootstrapSince, err)
 	}
-	return f.PersistStoreSignature()
+	return nil
 }
 
 // checkBootstrapLogCoverage refuses a bootstrap whose cut the peer's
@@ -239,10 +257,16 @@ func (f *Filer) ListExistingPeerUpdates(ctx context.Context) (existingNodes []*m
 	return cluster.ListExistingPeerUpdates(f.GetMaster(ctx), f.GrpcDialOption, f.MasterClient.FilerGroup, cluster.FilerType)
 }
 
-// SetStore installs the store. A store without a signature is fresh: a
-// signature is generated but written only when the store is initialized
-// (FinishBootstrap), so a bootstrap cut short by a restart leaves the store
-// fresh instead of half a namespace that passes for a complete one.
+// SetStore installs the store. A store is fresh while it holds a bootstrap
+// cut (FilerBootstrapSince), until FinishBootstrap drops it, so a bootstrap
+// cut short by a restart leaves the store fresh instead of half a namespace
+// that passes for a complete one.
+//
+// A store without a signature gets the cut and then a signature at once,
+// as upstream writes the signature here: filers sharing the store load the
+// same one however long this filer then waits for the master (8.23 item
+// H1). The cut goes first, so a restart between the two writes still finds
+// the store fresh.
 func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 	f.Store = NewFilerStoreWrapper(store)
 
@@ -250,23 +274,57 @@ func (f *Filer) SetStore(store FilerStore) (isFresh bool) {
 }
 
 func (f *Filer) setOrLoadFilerStoreSignature(store FilerStore) (isFresh bool) {
-	storeIdBytes, err := store.KvGet(context.Background(), []byte(FilerStoreId))
-	if err == ErrKvNotFound || err == nil && len(storeIdBytes) == 0 {
+	ctx := context.Background()
+	storeIdBytes, err := store.KvGet(ctx, []byte(FilerStoreId))
+	switch {
+	case err == ErrKvNotFound || err == nil && len(storeIdBytes) == 0:
+		if _, err := f.BootstrapSince(time.Now().Add(-LogFlushInterval)); err != nil {
+			glog.Fatalf("fresh store: %v", err)
+		}
 		f.Signature = util.RandomInt32()
-		glog.V(0).Infof("fresh store, %s will be %d once initialized", FilerStoreId, f.Signature)
+		if err := f.persistStoreSignature(); err != nil {
+			glog.Fatalf("fresh store: %v", err)
+		}
 		return true
-	} else if err == nil && len(storeIdBytes) == 4 {
+	case err == nil && len(storeIdBytes) == 4:
 		f.Signature = int32(util.BytesToUint32(storeIdBytes))
 		glog.V(0).Infof("existing %s = %d", FilerStoreId, f.Signature)
-	} else {
+	default:
 		glog.Fatalf("read %v=%v : %v", FilerStoreId, string(storeIdBytes), err)
+	}
+	cut, err := store.KvGet(ctx, []byte(FilerBootstrapSince))
+	switch {
+	case err == nil && len(cut) > 0:
+		glog.V(0).Infof("the bootstrap of this store has not finished")
+		return true
+	case err != nil && err != ErrKvNotFound:
+		glog.Fatalf("read %s: %v", FilerBootstrapSince, err)
 	}
 	return false
 }
 
-// PersistStoreSignature writes the signature SetStore generated for a fresh
+// AdoptStoredSignature reads the store signature again and takes the stored
+// one when another filer sharing the store wrote its own at the same moment
+// (both found the store without one). Called before this filer follows its
+// peers and serves requests, so no event carries the replaced signature.
+func (f *Filer) AdoptStoredSignature() error {
+	v, err := f.Store.KvGet(context.Background(), []byte(FilerStoreId))
+	if err != nil {
+		return fmt.Errorf("read %s: %v", FilerStoreId, err)
+	}
+	if len(v) != 4 {
+		return fmt.Errorf("read %s: unexpected value %x", FilerStoreId, v)
+	}
+	if sig := int32(util.BytesToUint32(v)); sig != f.Signature {
+		glog.Warningf("%s is %d, not %d: another filer on this store wrote it at the same time; using the stored one", FilerStoreId, sig, f.Signature)
+		f.Signature = sig
+	}
+	return nil
+}
+
+// persistStoreSignature writes the signature SetStore generated for a fresh
 // store; peers read it (filer.store.id) to follow this filer.
-func (f *Filer) PersistStoreSignature() error {
+func (f *Filer) persistStoreSignature() error {
 	storeIdBytes := make([]byte, 4)
 	util.Uint32toBytes(storeIdBytes, uint32(f.Signature))
 	if err := f.Store.KvPut(context.Background(), []byte(FilerStoreId), storeIdBytes); err != nil {
