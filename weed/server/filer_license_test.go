@@ -362,3 +362,61 @@ func TestBootstrapGate(t *testing.T) {
 		t.Fatalf("a refusal after the bootstrap: %v", cause)
 	}
 }
+
+// A client of an earlier version drops the content_hidden flag it does not
+// know. Its metadata update of a file whose inline content it was not
+// shown keeps the stored content, in either license state; real changes
+// of the content are stored as sent (8.23 item M5).
+func TestUpdateEntryKeepsContentForOldClient(t *testing.T) {
+	for _, denied := range []bool{true, false} {
+		testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+		store := &leveldb.LevelDBStore{}
+		if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+			t.Fatal(err)
+		}
+		testFiler.SetStore(store)
+		testFiler.DirBucketsPath = "/buckets"
+		node := licensetest.ValidNode(t)
+		if denied {
+			node = licensetest.DeniedNode(t)
+		}
+		fs := &FilerServer{filer: testFiler, license: node, option: &FilerOption{}}
+		ctx := context.Background()
+		update := func(e *filer_pb.Entry) *filer.Entry {
+			t.Helper()
+			if _, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/d", Entry: e}); err != nil {
+				t.Fatalf("denied %v: update: %v", denied, err)
+			}
+			got, err := testFiler.FindEntry(ctx, "/d/f")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		if err := testFiler.CreateEntry(ctx, &filer.Entry{FullPath: "/d/f", Attr: filer.Attr{Mode: 0644, FileSize: 5}, Content: []byte("hello")}, false, false, nil, false, 255); err != nil {
+			t.Fatal(err)
+		}
+
+		// chmod by an old weed mount that holds the entry without content
+		got := update(&filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 5}})
+		if string(got.Content) != "hello" || got.Mode&0777 != 0600 {
+			t.Fatalf("denied %v: after an old client's chmod: %q %o", denied, got.Content, got.Mode)
+		}
+		// new content
+		got = update(&filer_pb.Entry{Name: "f", Content: []byte("world!"), Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 6}})
+		if string(got.Content) != "world!" {
+			t.Fatalf("denied %v: new content %q", denied, got.Content)
+		}
+		// written into a chunk
+		got = update(&filer_pb.Entry{Name: "f", Chunks: []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 6}}, Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 6}})
+		if len(got.Content) != 0 || len(got.Chunks) != 1 {
+			t.Fatalf("denied %v: chunked %q %v", denied, got.Content, got.Chunks)
+		}
+		// truncated to 0
+		update(&filer_pb.Entry{Name: "f", Content: []byte("abc"), Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 3}})
+		got = update(&filer_pb.Entry{Name: "f", Attributes: &filer_pb.FuseAttributes{FileMode: 0600}})
+		if len(got.Content) != 0 || got.FileSize != 0 {
+			t.Fatalf("denied %v: truncated %q %d", denied, got.Content, got.FileSize)
+		}
+	}
+}

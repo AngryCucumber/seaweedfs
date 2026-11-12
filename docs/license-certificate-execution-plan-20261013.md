@@ -1180,6 +1180,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 6 实施（2026-11-12）：** `master.proto` 新增 `Heartbeat.license_instance = 22`、`KeepConnectedRequest.license_instance = 8`，用 protoc 28.3（v5.28.3）、protoc-gen-go v1.34.2、protoc-gen-go-grpc v1.5.1 重新生成，`master_grpc.pb.go` 无变化。`license/instance.go` 的 `Instance` 在进程启动时取 16 字节随机数；volume 的三处全量心跳经 `collectHeartbeat` 带上它，masterclient 的 `KeepConnectedRequest` 也带上（只有 filer 计数）。`Manager.AdmitNode(t, addr, instance)` 在已有存活流（`conns > 0`）且 `connInstance` 不同时返回 `NODE_LIMIT_EXCEEDED`（经限速日志），成功时记下实例，`DisconnectNode` 在最后一条流结束时删除。单测 `TestManagerOneInstancePerAddress`（filer 与 volume 各一遍）：同一实例 3 条流放行；另一实例、空实例被拒且在线数仍为 1；旧流全部断开后新实例放行、旧实例被拒；两个空实例放行，空对非空被拒。既有调用改为传空实例。本机回环复测（`dist/audit-r16/e2e/h2.sh`，测试根二进制，1/1/1 证书）：f1 如实通告 `127.0.0.1:18888`，f2 监听 `::1` 而通告同一地址；f2 被拒，日志 `NODE_LIMIT_EXCEEDED filer 127.0.0.1:18888 is registered by another running instance`，`GET /license` 为 filer 1/1，f1 的 PUT 201、GET 200，f2 不提供服务；停掉 f1 后 f2 在 8 秒内注册。审查时同样的部署两个 filer 都能读写。另：单 master goraft 启动后约 19 秒才选出 leader，脚本先等 `VALID` 再起 filer。
 
+**方案 7 实施（2026-11-12）：** `UpdateEntry` 在请求不带 `content_hidden` 时经 `licenseKeepsStoredContent`（`filer_license.go`）判定：已存条目有内联正文且无分块，请求无正文、无分块，`FileSize` 等于已存正文长度（且已存条目的 `Size()` 就是正文长度），远端对象相同，则沿用已存正文。不看证书状态。单测 `TestUpdateEntryKeepsContentForOldClient`（拒读态与有效态各一遍）：旧客户端的 chmod 保留 `hello` 并改权限；带新正文、写成分块、截断到 0 都按请求存储。修复前拒读态的 chmod 后正文为空。手册第 3 节第 3 条与第 9 节第 4 步写明客户端与 filer 同批升级、升级期间保持证书有效，并列出旧版 `filer.sync`、`filer.backup`、S3 网关在证书无效时的后果；这些出在客户端，服务端兜不住。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）

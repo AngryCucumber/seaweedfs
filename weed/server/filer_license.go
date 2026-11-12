@@ -218,6 +218,22 @@ func mergeHiddenContent(existing *filer.Entry, in *filer_pb.Entry) error {
 	return nil
 }
 
+// licenseKeepsStoredContent reports an update that keeps the stored inline
+// content although it does not carry the content_hidden flag: no content,
+// no chunks, the stored remote object and the size of the stored content.
+// Clients of earlier versions (weed mount, filer.sync, an S3 gateway) drop
+// the flag they do not know, and their chmod, touch or setfattr of a file
+// whose content was hidden would otherwise store it empty. Such an entry
+// reads as zeros, so no client means it, whatever the license state: the
+// entry may have been read while reads were denied and written back after
+// a renewal (8.23 item M5).
+func licenseKeepsStoredContent(existing *filer.Entry, in *filer_pb.Entry) bool {
+	return existing != nil && len(existing.Content) > 0 && len(in.Content) == 0 &&
+		len(existing.GetChunks()) == 0 && len(in.GetChunks()) == 0 &&
+		filer.FileSize(in) == uint64(len(existing.Content)) && existing.Size() == uint64(len(existing.Content)) &&
+		proto.Equal(existing.Remote, in.RemoteEntry)
+}
+
 func sameChunks(a, b []*filer_pb.FileChunk) bool {
 	if len(a) != len(b) {
 		return false

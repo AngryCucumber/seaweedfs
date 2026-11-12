@@ -194,6 +194,8 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		if err := fs.licenseMergeHiddenContent(ctx, util.FullPath(fullpath), entry, req.Entry); err != nil {
 			return nil, err
 		}
+	} else if licenseKeepsStoredContent(entry, req.Entry) {
+		req.Entry.Content = entry.Content
 	}
 
 	chunks, garbage, err2 := fs.cleanupChunks(fullpath, entry, req.Entry)

@@ -27,7 +27,7 @@
 
 1. **持久化并备份 `<mdir>`。** `weed master` 的 `-mdir` 默认是系统临时目录，重启后可能被清空，集群会回到“无证书、volume 与 filer 额度为 0”的状态。master 启动时发现 `-mdir` 在临时目录下会打 warning。`<mdir>/license/` 随 `<mdir>` 一起备份。
 2. **持久化 volume 的第一个 `-dir` 与 filer 的 `-defaultStoreDir`**，否则节点重启后要等 master 首帧才能放行读取。
-3. **升级顺序：先升级全部 master，再同批升级全部 volume 与 filer。** 旧版 volume 与 filer 能注册到新 master 并占名额，但不执行授权检查；证书无效时旧 filer 还读不到新 volume 上的数据（返回 500），混部比全旧或全新都差（计划 8.5 的 S14）。
+3. **升级顺序：先升级全部 master，再同批升级全部 volume 与 filer。** 旧版 volume 与 filer 能注册到新 master 并占名额，但不执行授权检查；证书无效时旧 filer 还读不到新 volume 上的数据（返回 500），混部比全旧或全新都差（计划 8.5 的 S14）。**客户端也在同一批：** `weed mount`、`filer.sync`、`filer.backup`、`weed s3`、`weed webdav` 等所有连 filer 的 gRPC 客户端，以及非共享存储的其他 filer，要与 filer 一起升级，升级期间保持证书有效。旧版客户端不认识隐藏正文的标记：证书无效时旧 `filer.sync`、`filer.backup` 会把内联小文件复制成空文件且偏移照常前进（续期后不会补），旧 S3 网关的 CopyObject 会把 403 写成对象内容；旧 `weed mount` 对这类文件做 chmod、touch、setfattr 时，新版 filer 会保留原正文（2026-11-12 起，此前会被清空）。默认 `-saveToFilerLimit=0` 时内联正文很少，影响面小。
 4. **master 之间的地址。** master 之间的授权 RPC 只接受来自 raft 成员、`-peers` 与本机地址的调用。master 经 NAT、另一块网卡或 Kubernetes 非 headless Service 互连时，对端看到的来源 IP 与登记地址不同，须在每台 master 的 `master.toml` 中补充：
 
    ```toml
@@ -189,7 +189,7 @@ echo "license.show" | weed shell -master=<master>:9333
 1. 停机前（或滚动前），用**新版二进制**对每台 master 的 `-mdir` 执行 `license.init`：一台生成，其余用 `-clusterId` 写入同一 id（同 4.2 第 1、2 步）。旧数据不受影响。
 2. 用申请签发证书，放到每台 master 上。
 3. 以新版二进制加 `-license.file` 启动全部 master。leader 对账完成后（`GET /license` 显示 `VALID`）才开放注册。
-4. 同批升级全部 volume 与 filer。它们在下一次心跳时注册。
+4. 同批升级全部 volume、filer 与连 filer 的客户端（mount、`filer.sync`、`filer.backup`、s3、webdav，见第 3 节第 3 条）。volume 与 filer 在下一次心跳时注册。
 5. 用 `GET /license` 确认 `nodes` 的在线数与实际一致，读取正常。
 
 注意：
