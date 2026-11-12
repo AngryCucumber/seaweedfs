@@ -28,7 +28,7 @@
 
 **第十五轮审核（2026-10-22，方案已定、代码未改）：** 对分支全部授权改动做了会话内审查，确认 12 项，均未改代码：5 项 P2（mount 截断到 0 后非隐藏类读失败残留、5 秒内 `EIO`；filer.backup 的 `backup.` 检查点键不在 `KvGet` 白名单，拒读期间回退到 1970；hashicorp raft 的 `GetConfiguration().Index()` 恒为 0，`RemoveMaster` 的 `MEMBERSHIP_CHANGED` 配置检查失效；对端地址校验的 DNS 解析失败无负缓存；leader 墙钟超前经 `SyncLicense` 推高 follower 水位）与 7 项 P3。逐项方案、提交顺序与两处待确认取舍见 8.22；2026-10-24 外部复核修正了其中方案 1、8、9 的缺陷（见 8.22 末尾）。
 
-**第十六轮审核（2026-11-12）：** 基于 `0580ee981` 确认 14 项：2 项高（共享存储上多个全新 filer 签名不一致、互相回放事件，由 8.22 方案 9 引入；节点额度按自报地址计数，多个 filer 通告同一地址只占 1 个名额）、5 项中（被拒过的全新 filer 准入时退出；mount reopen 卡住整个挂载点；follower 丢状态后同一任期内不再重推；换信任根后 `state.json` 里的证书被抹掉；未升级的客户端清空内联正文）与 7 项低。问题、方案与取舍见 8.23。
+**第十六轮审核（2026-11-12）：** 基于 `0580ee981` 确认 14 项：2 项高（共享存储上多个全新 filer 签名不一致、互相回放事件，由 8.22 方案 9 引入；节点额度按自报地址计数，多个 filer 通告同一地址只占 1 个名额）、5 项中（被拒过的全新 filer 准入时退出；mount reopen 卡住整个挂载点；follower 丢状态后同一任期内不再重推；换信任根后 `state.json` 里的证书被抹掉；未升级的客户端清空内联正文）与 7 项低。问题、方案与取舍见 8.23。14 项均已修复或补文档（2026-11-12，每项独立提交、带回归测试），macOS 与 Linux 上 CI 命令全部通过，H1、M1、H2、M2、M3、M4 在虚拟机真实集群上复测，读出口遗漏方向仍未审（见 8.23 末尾）。
 
 本文是实施计划，不是功能已完成声明。第 9 节的取舍已于 2026-10-13 由用户确认（决策 2、4、9 改选备选），证书声明、原因码、线格式常量与源码挂点以 [P0 契约](license-p0-contract-20261013.md) 为准。
 
@@ -1132,7 +1132,7 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 本轮核对无误的部分：七个 volume 数据 RPC 全部守卫，其余 35 个 RPC 不返回 needle 字节；内部令牌只出现在 `fetchWholeChunk`、`ChunkStreamReader`、`StreamContent` 与 filer/volume 之间，用户路径无泄漏；filer 六处隐藏点与 `KvGet` 一致，豁免按清理后的全路径判定；S3 CopyObject 的 403 不会变成对象内容；`Guard.AllowRead` 两次原子读无分配，心跳与 KeepConnected 只在 `state_version` 变化时下发；manager 不跨 RPC 持 `mu`，`persistMu → mu` 无反向获取；mount 锁序一致，写入时间戳单调；Cassandra 的 dirhash 布局、前缀上界与 session 清理正确。HTTP `/license/*` 只有白名单、gRPC `ImportLicense` 无鉴权、`/etc/` 整棵树豁免、master 主机上任意进程可读 `internal_read_key`，计划 1.3 与契约 5.3 均已接受，不计为问题。
 
-### 8.23 第十六轮审核（2026-11-12）
+### 8.23 第十六轮审核（2026-11-12，已修复并复测）
 
 第十六轮审核基于 `0580ee981`，范围是分支相对上游 `5e4696065` 的全部改动（52 个提交、190 个文件），只计授权分支引入或改动的代码。`CGO_ENABLED=0 go build ./...`、macOS 下 `go test -tags "elastic gocdk sqlite ydb rclone" ./...`（47 个包）、改动所在包的 `-race` 与 `go vet` 均通过。确认 14 项：2 项高、5 项中、7 项低；H1、M1、M2 出在 8.22 的修复提交里。审查清单与复现材料（单测、H2 的回环脚本）保存在本机 `dist/audit-r16/`（不入库）。"证书无效时读内容的出口是否还有遗漏"这一方向本轮没有结论，上一次完整核对见 8.22 末段。
 
@@ -1189,6 +1189,16 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 **方案 8 实施之三，L4（2026-11-12）：** `retryPromotions` 对每个待提升的 master 先经 `probePeer` 在操作锁外推一次授权状态（`peerRPCTimeout` 3 秒），确认后才调用 `JoinMaster`；不应答的直接跳过，等下一轮。`RetryPromotion`（对端重连时触发）不变。单测 `TestManagerUnreachablePendingVoterDoesNotBlockImports`：d 留作待提升且一直不应答，leader 持续 tick 期间 6 次幂等导入最长不超过 1 秒，d 仍在待提升集合；修复前最长 4.95 秒。
 
 **方案 8 实施之四，L5–L7（2026-11-12）：** L6：`writeStateFile` 序列化后超过 `maxStateFileBytes`（64 MiB，改为变量以便单测调小）时返回错误、不动原文件；`persist` 的调用方照常报错（导入、账本批次不被确认），重启仍能读回旧文件。单测 `TestStateFileWriteLimit`（上限调到 1 KiB，50 条账本的写入被拒，原有 1 条的文件仍可读）。L5：手册 4.2 与第 13 节写明 `-license.file` 每次启动都要可读、可验签（即使 `state.json` 已有更高序号，读不到或验不过都会让 master 退出），以及证书过期后只能拿续期证书恢复或替换 master（导入规则拒绝过期证书）；代码不变。L7：1.3 与契约 5.3 写明 rename 到 `/etc/` 可取回已隐藏的内联正文；代码不变。
+
+**全量验证（2026-11-12）：** macOS（Go 1.26.4，darwin/arm64）上以 `ae32349ed` 跑 `CGO_ENABLED=0 go test -tags "elastic gocdk sqlite ydb rclone" ./...`：48 个有测试的包全部通过（比审查时多出新增测试的 `util/http`）。改动所在的 `license`、`server`、`mount`、`filer`、`util/http` 包另以 `-race` 通过；`wdclient` 的 `TestConcurrentGetLocations` 在 `-race` 下报数据竞争，修复前的代码同样出现，竞争在上游未改动的 `vid_map.go` 与 `resetVidMap`，不是本轮引入。`go vet` 对改动涉及的 `filer`、`server`、`mount`、`util/http`、`license`、`wdclient`、`pb/...` 与修复前一致（各 5 条，均为上游）。Linux aarch64 虚拟机（Go 1.26.4，vendor 模式，`unshare -n` 网络隔离，`nice -n 19`）上以 `ae32349ed` 跑 CI 的精确命令 `go test -tags "elastic gocdk sqlite ydb tikv rclone" ./...`：48 个有测试的包全部通过，没有缓存结果，无构建失败（源码以 `git archive` 导出，含 `test/data`）。
+
+**真实集群验证（2026-11-12，虚拟机 10.211.55.3，`ae32349ed` 的 linux/arm64 静态二进制，注入 licensetest 测试信任根；对比用修复前 `9f0c84780`（代码同 `0580ee981`）的同配置二进制）：** 在独立网络命名空间 `lic16` 里以 dummy 地址（10.16.0.x master、10.16.1.1 volume、10.16.2.x filer）组建，自起一份 redis 7.0.7（10.16.3.1:16379，独立目录）作 filer 共享存储，证书按虚拟机时间签发。
+- H1 + M1：单 master 无证书启动，volume 与两台共用 redis 的全新 filer 都被拒（`filer 0/0 no license imported`），两台的 `filer.store.id` 相同（一台写入 `-977536235`，另一台读到同一值并记"引导未完成"）。导入 3/2/2 证书后 12 秒内两台都注册（`filer 2/2`）、进程都在，修复前这一步会 `Fatalf` 退出；后注册的一台记 "shares this filer's store (filer.store.id -977536235), nothing to copy"，两台日志都没有 "follow peer"（只在签名不同时出现）。经 f1 写 v1，2 秒后经 f2 覆盖为 v2，3 秒与 18 秒后两台都读到 v2。
+- H2：f3 通告 f1 的 `10.16.2.1:8888`、实际监听 10.16.2.3，被拒 `NODE_LIMIT_EXCEEDED filer 10.16.2.1:8888 is registered by another running instance`，`GET /license` 仍为 filer 2/2，f3 不提供服务。
+- M2：经 f1 的真实 FUSE 挂载（`nsenter --net`，挂载点在宿主可见），2 MB 分块文件 x 与内联文件 y。`SIGSTOP` volume 后读 x（挂起），1 秒后再次打开 x，0.5 秒后读 y：修复后 y 用 0.002 秒；修复前的 mount 做同样操作，y 一直被挡到手动恢复 volume，共 414 秒。修复后的那次 3 秒后恢复 volume，两次读 x 在 3.5 秒内完成、内容一致；修复前那次在 volume 停了约 7 分钟后读 x 得到 `EIO`，与 M2 无关，未深究。
+- M4：持有序号 1 证书的单 master 换成另一套测试根的二进制后为 `NO_LICENSE`，`unusable_certificates` 为 `license: LICENSE_UNTRUSTED_KID kid "licensetest" is not trusted`，10 秒后 `state.json` 仍是原证书、账本 3 条；换回原二进制立即 `VALID`、序号 1。
+- M3：3 台 goraft master 以序号 1 的 `-license.file` 组建并导入序号 2；follower m2 停机、删除 `license` 目录、`license.init` 后仍以序号 1 的 `-license.file` 重启。修复后 30 秒内 m2 持有序号 2（goraft 重新加入的前 15 秒它的 HTTP 不应答），leader 的 `voters_acked` 在它不可达期间不含它、追上后列入；leader 全程只对账 1 次，任期未变，序号 2 来自每轮推送而不是换任期。修复前同样流程 30 秒后 m2 仍是序号 1，`voters_acked` 却一直列着它。
+- 未在真实集群上验证：L1–L4、L6 只有单测；M5 需要旧版客户端，只有单测与读码；"证书无效时读内容的出口是否还有遗漏"仍未审。线上部署（`/data/massdb-oss`、Redis 7100–7105、Cassandra）没有触碰，其进程验证前后均已连续运行 3 天以上。测试进程已停止、网络命名空间已删除，目录与日志保留在虚拟机 `/root/claude-p5/lic16/`，脚本另存本机 `dist/audit-r16/vm/`（`lic16.sh`、`m2.sh`、`m3.sh`、签发工具 `signer.go`）。
 
 ---
 
