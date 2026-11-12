@@ -1171,6 +1171,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 2 实施（2026-11-12）：** `filehandle_map.go` 的 `AcquireFileHandle` 在表锁内只查找或创建句柄、`counter++`，释放表锁后才比较 entry 指针，不同时在 `entryLock` 写锁下复核并 `SetEntry`。8.22 方案 7 的锁序"句柄表锁 → `entryLock`"在这一处改为不嵌套；`invalidateHandle` 仍是"句柄锁 → `entryLock`"。单测 `TestOpenDuringSlowRead`：持 `/d/a` 的 `entryLock` 读锁模拟在途读取，`maybeReadEntry` + `AcquireFileHandle` 的 reopen 立即返回；带新 entry 的 open 等待该读取，期间 `/d/b` 的 open 与释放不受影响。修复前在第一步等满 2 秒失败；`TestSetEntryDuringUploads` 与 mount 全包 `-race` 通过。
 
+**方案 3 实施（2026-11-12）：** `ReadUrlAsStreamWithHeader` 的读循环读到 `LimitReader` 的 EOF 时，若响应是 gzip，把 gzip 读取器剩余部分读进 `io.Discard`，尾部校验失败按可重试错误返回。单测 `TestReadFullChunkChecksGzipTrailer`（`util/http`，新文件）：needle 等于 size 的 100 B、64 KiB、4 MiB 与原地截断的 200000→64 KiB、5→3 B，各一份正常、一份 CRC 损坏；修复前 64 KiB、4 MiB 与两种截断共 4 例漏检（截断过的分块自 `0c7389eda` 起从未校验），修复后全部报错，正常数据只交付前 size 字节。`TestStreamChunkTruncatedInPlace` 不变、通过。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）

@@ -373,6 +373,15 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 			fn(buf[:m])
 		}
 		if err == io.EOF {
+			if data != io.Reader(reader) && contentEncoding == "gzip" {
+				// The limit ends the read before the gzip reader reaches its
+				// trailer, which it checks only at the end of the stream:
+				// read on, dropping the bytes past size, so that a corrupt
+				// chunk still fails (8.23 item L1).
+				if _, err = io.Copy(io.Discard, reader); err != nil {
+					return true, err
+				}
+			}
 			return false, nil
 		}
 		if err != nil {
