@@ -269,7 +269,7 @@ func TestManagerSingleMaster(t *testing.T) {
 	if !a.Reconciling() || a.Status().Status != ReasonReconciling {
 		t.Fatal("a new leader must reconcile first")
 	}
-	wantCode(t, a.AdmitNode(NodeVolumeServer, "v1:8080"), CodeReconciling)
+	wantCode(t, a.AdmitNode(NodeVolumeServer, "v1:8080", ""), CodeReconciling)
 	_, err := a.Import(certRaw(t, 1, nil))
 	wantCode(t, err, CodeReconciling)
 
@@ -284,7 +284,7 @@ func TestManagerSingleMaster(t *testing.T) {
 	if s := a.Status(); s.Status != ReasonNoLicense || s.Role != "leader" || s.TrustRoot != "test" {
 		t.Fatalf("status %+v", s)
 	}
-	wantCode(t, a.AdmitNode(NodeVolumeServer, "v1:8080"), CodeNodeLimitExceeded)
+	wantCode(t, a.AdmitNode(NodeVolumeServer, "v1:8080", ""), CodeNodeLimitExceeded)
 
 	v := a.StateVersion()
 	out, err := a.Import(certRaw(t, 1, nil))
@@ -405,7 +405,7 @@ func TestManagerReconcileWritesBack(t *testing.T) {
 	if !c.m("b").Reconciling() {
 		t.Fatal("reconcile must need a voter majority")
 	}
-	wantCode(t, c.m("b").AdmitNode(NodeFiler, "f:8888"), CodeReconciling)
+	wantCode(t, c.m("b").AdmitNode(NodeFiler, "f:8888", ""), CodeReconciling)
 
 	// With C reachable B picks 11 and writes it back before it opens.
 	c.setDown(false, "c")
@@ -495,11 +495,11 @@ func TestManagerLedgerReplicationAndTakeOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, v := range []string{"v1:8080", "v2:8080"} {
-		if err := a.AdmitNode(NodeVolumeServer, v); err != nil {
+		if err := a.AdmitNode(NodeVolumeServer, v, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	wantCode(t, a.AdmitNode(NodeVolumeServer, "v3:8080"), CodeNodeLimitExceeded)
+	wantCode(t, a.AdmitNode(NodeVolumeServer, "v3:8080", ""), CodeNodeLimitExceeded)
 	a.DisconnectNode(NodeVolumeServer, "v2:8080")
 
 	term := c.term
@@ -548,8 +548,8 @@ func TestManagerLedgerReplicationAndTakeOver(t *testing.T) {
 		t.Fatalf("write-back %+v", got.LedgerVersion)
 	}
 	// Both entries still hold their slots.
-	wantCode(t, c.m("b").AdmitNode(NodeVolumeServer, "v3:8080"), CodeNodeLimitExceeded)
-	if err := c.m("b").AdmitNode(NodeVolumeServer, "v2:8080"); err != nil {
+	wantCode(t, c.m("b").AdmitNode(NodeVolumeServer, "v3:8080", ""), CodeNodeLimitExceeded)
+	if err := c.m("b").AdmitNode(NodeVolumeServer, "v2:8080", ""); err != nil {
 		t.Fatal("a ledger address re-registers:", err)
 	}
 
@@ -574,7 +574,7 @@ func TestManagerLedgerSurvivesTermReset(t *testing.T) {
 	if _, err := c.m("a").Import(certRaw(t, 1, withLimits(3, 2, 1))); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.m("a").AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	if err := c.m("a").AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 	batchDone := func(id string) func() bool {
@@ -614,7 +614,7 @@ func TestManagerLedgerSurvivesTermReset(t *testing.T) {
 	}
 
 	// Batches in this term keep the epoch and move the revision.
-	c.m("c").AdmitNode(NodeVolumeServer, "v2:8080")
+	c.m("c").AdmitNode(NodeVolumeServer, "v2:8080", "")
 	c.now.Add(int64(retryInterval / time.Second))
 	c.m("c").replicateLedger(term)
 	waitFor(t, "ledger batch", batchDone("c"))
@@ -930,7 +930,7 @@ func TestManagerAdmissionNotBlockedBySlowPeer(t *testing.T) {
 			time.Sleep(2 * time.Second)
 		}
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "10.0.1.1:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "10.0.1.1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 	c.now.Add(int64(retryInterval / time.Second))
@@ -955,7 +955,7 @@ func TestManagerAdmissionNotBlockedBySlowPeer(t *testing.T) {
 			defer wg.Done()
 			<-gate
 			start := time.Now()
-			errs[i] = a.AdmitNode(NodeVolumeServer, fmt.Sprintf("10.0.0.%d:%d", i/250, 8080+i%250))
+			errs[i] = a.AdmitNode(NodeVolumeServer, fmt.Sprintf("10.0.0.%d:%d", i/250, 8080+i%250), "")
 			lat[i] = time.Since(start)
 		}(i)
 	}
@@ -982,7 +982,7 @@ func TestManagerAdmissionAndRelease(t *testing.T) {
 	c := newFakeCluster(t, "a")
 	a := c.start("a", nil)
 	c.elect("a")
-	err := a.AdmitNode(NodeFiler, "f1:8888")
+	err := a.AdmitNode(NodeFiler, "f1:8888", "")
 	wantCode(t, err, CodeNodeLimitExceeded)
 	if !strings.Contains(err.Error(), "no license imported") {
 		t.Fatalf("message %q", err)
@@ -990,11 +990,11 @@ func TestManagerAdmissionAndRelease(t *testing.T) {
 	if _, err := a.Import(certRaw(t, 1, withLimits(1, 1, 1))); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeFiler, "f1:8888"); err != nil {
+	if err := a.AdmitNode(NodeFiler, "f1:8888", ""); err != nil {
 		t.Fatal(err)
 	}
-	wantCode(t, a.AdmitNode(NodeFiler, "f2:8888"), CodeNodeLimitExceeded)
-	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	wantCode(t, a.AdmitNode(NodeFiler, "f2:8888", ""), CodeNodeLimitExceeded)
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal("quotas are per type:", err)
 	}
 	wantCode(t, a.ReleaseNode("f1:8888"), CodeNodeOnline)
@@ -1008,14 +1008,14 @@ func TestManagerAdmissionAndRelease(t *testing.T) {
 	if want := []GraceNode{{Type: NodeFiler, Address: "f1:8888", LastSeen: now, ReleaseAt: now + LedgerGraceSeconds}}; !reflect.DeepEqual(s.GraceNodes, want) {
 		t.Fatalf("grace nodes %+v, want %+v", s.GraceNodes, want)
 	}
-	wantCode(t, a.AdmitNode(NodeFiler, "f2:8888"), CodeNodeLimitExceeded)
+	wantCode(t, a.AdmitNode(NodeFiler, "f2:8888", ""), CodeNodeLimitExceeded)
 	if err := a.ReleaseNode("f1:8888"); err != nil {
 		t.Fatal(err)
 	}
 	if g := a.Status().GraceNodes; len(g) != 0 {
 		t.Fatalf("released node still listed: %+v", g)
 	}
-	if err := a.AdmitNode(NodeFiler, "f2:8888"); err != nil {
+	if err := a.AdmitNode(NodeFiler, "f2:8888", ""); err != nil {
 		t.Fatal(err)
 	}
 	// Grace expiry frees a slot too.
@@ -1027,7 +1027,7 @@ func TestManagerAdmissionAndRelease(t *testing.T) {
 		defer a.mu.Unlock()
 		return !a.ledgerSending
 	})
-	if err := a.AdmitNode(NodeFiler, "f3:8888"); err != nil {
+	if err := a.AdmitNode(NodeFiler, "f3:8888", ""); err != nil {
 		t.Fatal(err)
 	}
 	// A renewal with the same quotas still fits the ledger.
@@ -1035,7 +1035,7 @@ func TestManagerAdmissionAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v2:8080"); err == nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v2:8080", ""); err == nil {
 		t.Fatal("over quota")
 	}
 }
@@ -1060,7 +1060,7 @@ func TestManagerNodeStreams(t *testing.T) {
 
 	// A reconnect whose old stream closes late keeps the node online.
 	for i := 0; i < 2; i++ {
-		if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+		if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1079,14 +1079,14 @@ func TestManagerNodeStreams(t *testing.T) {
 	if e := entry(a, "v1:8080"); e != grace {
 		t.Fatalf("grace moved: %+v", e)
 	}
-	err := a.AdmitNode(NodeVolumeServer, "v2:8080")
+	err := a.AdmitNode(NodeVolumeServer, "v2:8080", "")
 	if err == nil || err.Error() != "license: NODE_LIMIT_EXCEEDED volume_server 1/1" {
 		t.Fatalf("message %v", err)
 	}
 
 	// A stream that ends after this master lost leadership leaves the
 	// ledger to the new leader.
-	if err := a.AdmitNode(NodeFiler, "f1:8888"); err != nil {
+	if err := a.AdmitNode(NodeFiler, "f1:8888", ""); err != nil {
 		t.Fatal(err)
 	}
 	c.setDown(true, "a")
@@ -1112,10 +1112,10 @@ func TestManagerImportChecksLedgerAndMasters(t *testing.T) {
 	if _, err := a.Import(certRaw(t, 1, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v2:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v2:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 	_, err := a.Import(certRaw(t, 2, withLimits(3, 1, 2)))
@@ -1166,7 +1166,7 @@ func TestManagerJoinKeepsLedgerPending(t *testing.T) {
 	if _, err := a.Import(certRaw(t, 1, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 	// The join pushes the unsent change to D under a new version ...
@@ -1432,7 +1432,7 @@ func TestManagerRemoveMasterWaitsForLeaderDisk(t *testing.T) {
 	// The ledger with v1 reaches b and c but not a's disk. Removing b would
 	// leave it on c only, and removing c next on nobody's disk.
 	failing.Store(true)
-	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 	err := a.RemoveMaster(ctx, "b", remove("b"))
@@ -1745,10 +1745,10 @@ func TestManagerReconcileDisconnectDuringReconcile(t *testing.T) {
 	if _, err := a.Import(certRaw(t, 1, withLimits(3, 2, 1))); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v2:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v2:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1882,7 +1882,7 @@ func TestManagerKeepsUnusableCertificates(t *testing.T) {
 	if _, err := a.Import(raw); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.AdmitNode(NodeVolumeServer, "v1:8080"); err != nil {
+	if err := a.AdmitNode(NodeVolumeServer, "v1:8080", ""); err != nil {
 		t.Fatal(err)
 	}
 	a.persistOrLog()
@@ -1942,5 +1942,55 @@ func TestManagerKeepsUnusableCertificates(t *testing.T) {
 	}
 	if newestOnDisk() != signed || b.Status().UnusableCertificates != "" {
 		t.Fatalf("after an import: unusable %q", b.Status().UnusableCertificates)
+	}
+}
+
+// Nodes that advertise one address do not share its slot: while the
+// address has live streams only their process is admitted under it; the
+// address is free for another process once they end (8.23 item H2).
+func TestManagerOneInstancePerAddress(t *testing.T) {
+	c := newFakeCluster(t, "a")
+	a := c.start("a", nil)
+	c.elect("a")
+	if _, err := a.Import(certRaw(t, 1, withLimits(1, 1, 1))); err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []NodeType{NodeFiler, NodeVolumeServer} {
+		addr := "10.0.0.1:8888"
+		// One process may hold several streams (a reconnect whose old
+		// stream closes late).
+		for i := 0; i < 3; i++ {
+			if err := a.AdmitNode(typ, addr, "p1"); err != nil {
+				t.Fatalf("%s stream %d: %v", typ, i, err)
+			}
+		}
+		err := a.AdmitNode(typ, addr, "p2")
+		wantCode(t, err, CodeNodeLimitExceeded)
+		if !strings.Contains(err.Error(), "another running instance") {
+			t.Fatalf("%s: %v", typ, err)
+		}
+		wantCode(t, a.AdmitNode(typ, addr, ""), CodeNodeLimitExceeded)
+		if n := a.Status().Nodes[string(typ)]; n.Online != 1 {
+			t.Fatalf("%s nodes %+v", typ, n)
+		}
+		for i := 0; i < 3; i++ {
+			a.DisconnectNode(typ, addr)
+		}
+		// A restart of the node: the address is free for the new process.
+		if err := a.AdmitNode(typ, addr, "p2"); err != nil {
+			t.Fatalf("%s after the old streams ended: %v", typ, err)
+		}
+		wantCode(t, a.AdmitNode(typ, addr, "p1"), CodeNodeLimitExceeded)
+		a.DisconnectNode(typ, addr)
+
+		// Nodes of earlier versions report no instance.
+		for i := 0; i < 2; i++ {
+			if err := a.AdmitNode(typ, addr, ""); err != nil {
+				t.Fatalf("%s without instance: %v", typ, err)
+			}
+		}
+		wantCode(t, a.AdmitNode(typ, addr, "p3"), CodeNodeLimitExceeded)
+		a.DisconnectNode(typ, addr)
+		a.DisconnectNode(typ, addr)
 	}
 }

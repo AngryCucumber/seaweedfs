@@ -164,6 +164,10 @@ P4 修订：
 - 拒绝帧只填 `license_reject_reason`，volume 收到后置 `NODE_REJECTED` 并跳过该帧的卷参数比较（不填 `VolumeSizeLimit`、`Preallocate`，避免被当作参数变化）。节点只在状态由未拒绝变为拒绝时打一条 error 日志，之后的重试只有既有的 V(0) 连接失败日志；master 的拒绝日志每分钟至多 1 条，附带这一分钟内被合并的次数。
 - 断开计时：master 按地址记录本 leader 上存活的注册流数，最后一条流结束才把账本条目置为离线并开始宽限；已离线条目再次断开不重置 `last_seen`；不再是 leader 的 master 只减计数、不改本地账本副本（以 leader 的 `SyncLedger` 为准）。这样快速重连时旧流晚于新流关闭，不会把在线节点误置为宽限。
 
+2026-11-12 修订（计划 8.23 H2）：
+
+- 一个地址只容一个存活实例。节点进程启动时生成随机实例 id（`license.Instance`，32 位十六进制），volume 经 `Heartbeat.license_instance`、filer 经 `KeepConnectedRequest.license_instance` 上报。leader 记录每个地址存活注册流的实例 id；该地址已有存活流而实例 id 不同时，按上表"超额"一行拒绝，消息为 `license: NODE_LIMIT_EXCEEDED volume_server|filer <addr> is registered by another running instance`，节点侧处理不变（置 `NODE_REJECTED`、按既有循环重试）。同一实例的多条流照常计数。节点重启后，旧流在 leader 发现其结束前（进程退出时立即，主机宕机时 gRPC keepalive 约 30 秒）新进程会被拒，之后注册成功。旧版节点不带实例 id，按空 id 处理：空对空放行（旧行为），空对非空拒绝。
+
 ### 2.5 数据面错误码
 
 | 码 | 出现位置 | 含义 |
@@ -181,7 +185,7 @@ P4 修订：
 | 内部令牌 gRPC 元数据键 | `x-massdb-internal-read`，值同上（5.2） |
 | 拒绝原因头 | `X-MassDB-License-Reason` |
 | 隐藏正文头 | `X-MassDB-Content-Hidden: true` |
-| `master.proto` | `HeartbeatResponse.license_reject_reason = 8`、`HeartbeatResponse.license = 9`、`KeepConnectedResponse.license = 3`（当前最大字段号分别为 7、2，已核对）；新增消息与 RPC 见计划 4.1 |
+| `master.proto` | `HeartbeatResponse.license_reject_reason = 8`、`HeartbeatResponse.license = 9`、`KeepConnectedResponse.license = 3`（当前最大字段号分别为 7、2，已核对）；新增消息与 RPC 见计划 4.1。2026-11-12 新增 `Heartbeat.license_instance = 22`、`KeepConnectedRequest.license_instance = 8`（原最大字段号 21、7；2.4 修订） |
 | `filer.proto` | `Entry.content_hidden`（字段号见 5.3） |
 | 状态文件 | master `<mdir>/license/state.json`；volume 第一个 `-dir` 下 `license-cache.json`；filer `-defaultStoreDir` 下 `license-cache.json`；均为写临时文件 + `fsync` + `rename` |
 | 无证书时的准入 | volume 0、filer 0；master 只允许 `-peers` ≤ 1 的新集群引导，动态加入 0（5.1） |

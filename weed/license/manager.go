@@ -172,7 +172,7 @@ type Manager struct {
 	// unchanged while no other certificate replaces them, so a binary that
 	// trusts them still finds them; they are never sent to other masters
 	// (8.23 item M4).
-	kept keptCerts
+	kept      keptCerts
 	key       []byte
 	clock     ClockState
 	ledger    *Ledger
@@ -218,6 +218,9 @@ type Manager struct {
 	// ends, so a quick reconnect whose old stream closes late keeps it
 	// online.
 	conns map[ledgerKey]int
+	// connInstance is the process instance of the live streams in conns:
+	// one running instance per address (8.23 item H2).
+	connInstance map[ledgerKey]string
 	// rejectLogAt and rejectsSinceLog limit refused registrations in the
 	// log to one line a minute.
 	rejectLogAt     time.Time
@@ -242,6 +245,7 @@ func NewManager(opt ManagerOption) (*Manager, error) {
 		ledger:         NewLedger(nil),
 		acked:          map[string]uint64{},
 		conns:          map[ledgerKey]int{},
+		connInstance:   map[ledgerKey]string{},
 		validateTokens: validatePerMinute,
 	}
 	if m.timeNow == nil {
@@ -1508,13 +1512,27 @@ func (m *Manager) RemoveMaster(ctx context.Context, id string, remove func() err
 // when its stream opens on the leader. It never waits for peers. Each
 // successful call must be paired with a DisconnectNode when the stream
 // ends.
-func (m *Manager) AdmitNode(t NodeType, addr string) error {
+//
+// instance identifies the node process (Instance). The quota counts
+// addresses, so while an address has live streams only that process is
+// admitted under it: nodes that advertise one address and listen on
+// others (-ip.bind) would otherwise share one slot (8.23 item H2). A
+// restarted node is refused until the master sees its old stream end.
+// Nodes of earlier versions report no instance and are admitted together
+// as before; they do not guard reads anyway.
+func (m *Manager) AdmitNode(t NodeType, addr, instance string) error {
 	if m.Reconciling() {
 		return &Error{Code: CodeReconciling}
 	}
 	now := m.now()
+	key := ledgerKey{t, addr}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.conns[key] > 0 && m.connInstance[key] != instance {
+		err := errorf(CodeNodeLimitExceeded, "%s %s is registered by another running instance", t, addr)
+		m.logRejectLocked(t, addr, err)
+		return err
+	}
 	if err := m.ledger.Admit(t, addr, now, m.certs.Limits(now)); err != nil {
 		if e, ok := err.(*Error); ok {
 			err = m.noLicenseHint(e)
@@ -1522,7 +1540,8 @@ func (m *Manager) AdmitNode(t NodeType, addr string) error {
 		m.logRejectLocked(t, addr, err)
 		return err
 	}
-	m.conns[ledgerKey{t, addr}]++
+	m.conns[key]++
+	m.connInstance[key] = instance
 	m.ledgerDirty = true
 	return nil
 }
@@ -1558,6 +1577,7 @@ func (m *Manager) DisconnectNode(t NodeType, addr string) {
 		return
 	}
 	delete(m.conns, key)
+	delete(m.connInstance, key)
 	if !leader {
 		return
 	}

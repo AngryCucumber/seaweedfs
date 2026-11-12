@@ -17,6 +17,7 @@ import (
 	"golang.org/x/net/context"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/license"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -152,7 +153,7 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 			}
 			if volumeOptsChanged {
 				if vs.store.MaybeAdjustVolumeMax() {
-					if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+					if err = stream.Send(vs.collectHeartbeat()); err != nil {
 						glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", vs.currentMaster, err)
 						return
 					}
@@ -167,7 +168,7 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 		}
 	}()
 
-	if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+	if err = stream.Send(vs.collectHeartbeat()); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 		return "", err
 	}
@@ -252,7 +253,7 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 		case <-volumeTickChan.C:
 			glog.V(4).Infof("volume server %s:%d heartbeat", vs.store.Ip, vs.store.Port)
 			vs.store.MaybeAdjustVolumeMax()
-			if err = stream.Send(vs.store.CollectHeartbeat()); err != nil {
+			if err = stream.Send(vs.collectHeartbeat()); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
 				return "", err
 			}
@@ -284,4 +285,13 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 			return
 		}
 	}
+}
+
+// collectHeartbeat is a full heartbeat with the license instance of this
+// process: the master admits one running volume server per address
+// (plan 8.23 item H2).
+func (vs *VolumeServer) collectHeartbeat() *master_pb.Heartbeat {
+	heartbeat := vs.store.CollectHeartbeat()
+	heartbeat.LicenseInstance = license.Instance
+	return heartbeat
 }

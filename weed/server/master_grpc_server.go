@@ -152,7 +152,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			// its license reconcile is done, and a new address needs a free
 			// slot. The volume server retries either way.
 			addr := util.JoinHostPort(heartbeat.Ip, int(heartbeat.Port))
-			if err := ms.License.AdmitNode(license.NodeVolumeServer, addr); err != nil {
+			if err := ms.License.AdmitNode(license.NodeVolumeServer, addr, heartbeat.LicenseInstance); err != nil {
 				if license.IsCode(err, license.CodeNodeLimitExceeded) {
 					if sendErr := stream.Send(&master_pb.HeartbeatResponse{
 						LicenseRejectReason: string(license.CodeNodeLimitExceeded),
@@ -321,7 +321,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	// Filers register under the node quota (plan 3.4); other clients do
 	// not count.
 	if req.ClientType == cluster.FilerType {
-		if err := ms.License.AdmitNode(license.NodeFiler, clientAddress); err != nil {
+		if err := ms.License.AdmitNode(license.NodeFiler, clientAddress, req.LicenseInstance); err != nil {
 			return licenseGrpcError(err)
 		}
 		defer ms.License.DisconnectNode(license.NodeFiler, clientAddress)

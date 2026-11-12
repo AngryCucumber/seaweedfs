@@ -76,6 +76,7 @@
 - `filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` 是独立进程，没有内部令牌，证书无效时被拦（第 9 节决策 3），遇到隐藏正文的事件停在原偏移，续期后续传（1.5）。S3 `CopyObject` 的源读取经 F1 被拦，并按 5.2 做状态校验。
 - master 的静态 `-peers` 由启动前的本地证书检查约束（v9，3.4）；hashicorp 已有 raft 配置的成员重启只计数不检查。
 - 成员账本按批次（≤ 5 秒）复制并要求 voter 多数派确认；切主最多丢最近一个未确认批次内新加入的节点记录，不承诺固定秒数（3.4）。
+- 节点额度按节点通告的地址计，同一地址只容一个存活的节点进程（2026-11-12，8.23 H2）。进程的实例 id 由节点自报，伪造它（让多个进程报同一个 id 与地址）需要改二进制，与上文"替换二进制不能完全防住"同属一类；不带实例 id 的旧版节点可以共用一个地址，但旧版节点本来就不执行读守卫。
 
 ### 1.4 filer 内部读取通道（限定四个读取函数）
 
@@ -1176,6 +1177,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 **方案 4 实施（2026-11-12）：** `pushPending` 每 `retryInterval` 向除自己以外的全部成员推送当前状态；推送期间 `rev` 未变时，成功的成员记为已确认，失败或持有其他状态的成员删除确认记录（`ahead` 仍经 `adoptAhead`）。接收方 `ApplySync` 无变化时只走 `ensureDurable`，已落盘则不写。单测 `TestManagerResyncsFollowerThatLostState`（由审查单测改写）：c 按手册第 13 节恢复并带旧序号 `-license.file` 启动，一次推送后持有序号 2 与 32 字节内部令牌、列入 `voters_acked`；c 不可达时一次推送后移出；b 以空目录启动后同样追上；a 下线后 b 当选仍是序号 2。修复前在第一次推送后失败（c 仍是序号 1、令牌 0 字节）。手册第 13 节与 `voters_acked` 一行同步修正。
 
 **方案 5 实施（2026-11-12）：** `load` 对验不过（`parseCertPair` 失败或部署不符）的证书记入 `Manager.kept`（原文与原因），打一条 error 日志后按无证书运行；`persist` 经 `certsToWriteLocked` 在没有可用证书时写回 `kept` 的原文，有了证书（导入、`-license.file`、leader 推送、对账采纳）后自然改写。`stateLocked` 不含 `kept`，原文不推给其他 master。`Status` 新增 `unusable_certificates`（`omitempty`）。单测 `TestManagerKeepsUnusableCertificates`：换信任根后 `NO_LICENSE` 且 `unusable_certificates` 非空、`State()` 不带原文，tick 与写盘后文件仍是原证书；换回原信任根恢复序号 1 与账本；新信任根导入自己的证书后文件被替换。修复前 `unusable_certificates` 为空、证书被抹掉。goraft 多 master 的启动检查不变（仍以 `NODE_LIMIT_EXCEEDED master <n>/0` 退出），手册第 7 节"换钥"写明换根要先用新根证书经 `-license.file` 启动。
+
+**方案 6 实施（2026-11-12）：** `master.proto` 新增 `Heartbeat.license_instance = 22`、`KeepConnectedRequest.license_instance = 8`，用 protoc 28.3（v5.28.3）、protoc-gen-go v1.34.2、protoc-gen-go-grpc v1.5.1 重新生成，`master_grpc.pb.go` 无变化。`license/instance.go` 的 `Instance` 在进程启动时取 16 字节随机数；volume 的三处全量心跳经 `collectHeartbeat` 带上它，masterclient 的 `KeepConnectedRequest` 也带上（只有 filer 计数）。`Manager.AdmitNode(t, addr, instance)` 在已有存活流（`conns > 0`）且 `connInstance` 不同时返回 `NODE_LIMIT_EXCEEDED`（经限速日志），成功时记下实例，`DisconnectNode` 在最后一条流结束时删除。单测 `TestManagerOneInstancePerAddress`（filer 与 volume 各一遍）：同一实例 3 条流放行；另一实例、空实例被拒且在线数仍为 1；旧流全部断开后新实例放行、旧实例被拒；两个空实例放行，空对非空被拒。既有调用改为传空实例。本机回环复测（`dist/audit-r16/e2e/h2.sh`，测试根二进制，1/1/1 证书）：f1 如实通告 `127.0.0.1:18888`，f2 监听 `::1` 而通告同一地址；f2 被拒，日志 `NODE_LIMIT_EXCEEDED filer 127.0.0.1:18888 is registered by another running instance`，`GET /license` 为 filer 1/1，f1 的 PUT 201、GET 200，f2 不提供服务；停掉 f1 后 f2 在 8 秒内注册。审查时同样的部署两个 filer 都能读写。另：单 master goraft 启动后约 19 秒才选出 leader，脚本先等 `VALID` 再起 filer。
 
 ---
 

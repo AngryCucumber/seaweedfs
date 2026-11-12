@@ -231,6 +231,7 @@ echo "license.show" | weed shell -master=<master>:9333
 | 读取 403，原因 `FEATURE_MISSING` | 证书不含 `DATA_READ`，重新签发 |
 | 读取 403，原因 `CLOCK_SUSPECT` | leader 墙钟比它记录的最大时间（水位）落后超过 5 秒。先校正时钟，墙钟重新超过水位后自动恢复；若无法等待，导入一张 `sequence` 更高且 `issued_at` 不晚于当前时间的证书完成修复 |
 | 读取 403，原因 `NOT_READY` | 节点没有缓存且还没收到 master 首帧：master 不可达，或 master 仍是旧版 |
+| filer 或 volume 日志 `NODE_LIMIT_EXCEEDED ... <addr> is registered by another running instance` | 另一个进程正以同一地址（`-ip`、`-port`）注册着：两台节点的通告地址配成了一样，或节点刚重启、master 还没发现旧连接断开（进程退出时立即，主机宕机时约 30 秒，之后自动注册）。每个节点必须通告自己的真实地址（2026-11-12 起） |
 | 读取 403，原因 `NODE_REJECTED` | 该节点超额被拒，见上面的 `NODE_LIMIT_EXCEEDED` |
 | 导入 503 `NOT_LEADER` | 发到了 follower，改发到响应里 `leader` 给出的地址 |
 | 导入 503 `PARTIAL_COMMIT` | 多数 master 不可达，恢复后重新导入同一文件 |
