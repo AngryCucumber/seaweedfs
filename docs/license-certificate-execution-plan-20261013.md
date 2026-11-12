@@ -69,7 +69,7 @@
 - 节点以 master 下发的 `master_now_unix_ms` 为时钟锚点，但不早于本地墙钟减 5 分钟（4.3，2026-10-14 加固）。让节点连上伪造的 master、或在明文链路上改写该字段，配合一张该集群曾经有效的证书，至多让已过期的证书在节点上多生效 5 分钟；更多则须把节点机器的时钟一起回拨，属于本节“整机时间回滚”。
 - G2 只在建流时检查，证书有效期间已开始的 gRPC 数据流在到期后不中断。
 - 同进程的 webdav（`weed server -webdav`）解析 manifest 时会经内部通道读到 manifest 块（只含 chunk id 列表）；数据块经 `fetchChunkRange` 读取，不带令牌，仍被拦。
-- **内联正文的剩余边界（v9）：** 系统豁免路径（`/etc/` 全部、`/topics/` 下的 `topic.conf` 与 `*.offset`）的正文经 gRPC 照常可读，能经 filer HTTP 写 `/etc/` 的用户可借此存取小文件；`other/java` 客户端（不在构建内）读到空正文，回写依赖 protobuf-java 保留未知字段；证书到期前已发出的订阅事件不追回。
+- **内联正文的剩余边界（v9）：** 系统豁免路径（`/etc/` 全部、`/topics/` 下的 `topic.conf` 与 `*.offset`）的正文经 gRPC 照常可读，能经 filer HTTP 写 `/etc/` 的用户可借此存取小文件；豁免按条目当前的路径判定，rename 不检查授权，所以任何已隐藏的内联文件被 rename 到 `/etc/` 下后正文即可经 gRPC 读出，能对 filer 做 rename 的客户端都能这样取回内联正文（2026-11-12 写明，8.23 L7）；`other/java` 客户端（不在构建内）读到空正文，回写依赖 protobuf-java 保留未知字段；证书到期前已发出的订阅事件不追回。
 - filer 按 `notification.toml` 向外部队列（Kafka、SQS 等）发送的元数据事件在服务端生成，内联正文不隐藏；该出口由运维配置，与内部维护同级（P3 补记）。
 - 超额被拒（`NODE_REJECTED`）的 filer 只拒绝自身的 HTTP/S3 读取与 gRPC 内联正文；它仍接受写入、提供元数据与 `LookupVolume`，经它取得分块位置后直连 volume 读取的客户端（mount、`fs.cat` 等）不受影响，因为 volume 的证书有效。filer 额度约束的是能经 HTTP/S3 对外提供读取的 filer，不阻止超额 filer 充当 mount 的元数据端点（P4 补记）。
 - volume server `-dir` 下的 `.dat/.idx` 文件本身不加密；证书不是数据保密方案。整机时间与状态一起回滚、替换二进制，离线证书不能完全防住。
@@ -1187,6 +1187,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 **方案 8 实施之二，L3（2026-11-12）：** `ownMetaEvent` 不再因为文件有打开的句柄就放弃：下载标记只由无句柄的 `cacheRemoteEntry` 写下，此后打开的句柄取的正是 meta cache 里已保存的条目，事件对它同样跳过；经句柄的下载不写标记，仍由 `invalidateHandle` 的 `ownCacheEvent` 处理。标记超过 `remoteDownloadMarkTTL`（1 分钟）即作废删除，不再吞掉别的客户端的缓存事件。单测 `TestTruncateWithoutHandleThenOpen`：无句柄截断到 3、打开、再到达下载事件，meta cache 与句柄都保持 3；过期标记下的下载事件照常生效（大小 5）。修复前 meta cache 被改回 5。
 
 **方案 8 实施之三，L4（2026-11-12）：** `retryPromotions` 对每个待提升的 master 先经 `probePeer` 在操作锁外推一次授权状态（`peerRPCTimeout` 3 秒），确认后才调用 `JoinMaster`；不应答的直接跳过，等下一轮。`RetryPromotion`（对端重连时触发）不变。单测 `TestManagerUnreachablePendingVoterDoesNotBlockImports`：d 留作待提升且一直不应答，leader 持续 tick 期间 6 次幂等导入最长不超过 1 秒，d 仍在待提升集合；修复前最长 4.95 秒。
+
+**方案 8 实施之四，L5–L7（2026-11-12）：** L6：`writeStateFile` 序列化后超过 `maxStateFileBytes`（64 MiB，改为变量以便单测调小）时返回错误、不动原文件；`persist` 的调用方照常报错（导入、账本批次不被确认），重启仍能读回旧文件。单测 `TestStateFileWriteLimit`（上限调到 1 KiB，50 条账本的写入被拒，原有 1 条的文件仍可读）。L5：手册 4.2 与第 13 节写明 `-license.file` 每次启动都要可读、可验签（即使 `state.json` 已有更高序号，读不到或验不过都会让 master 退出），以及证书过期后只能拿续期证书恢复或替换 master（导入规则拒绝过期证书）；代码不变。L7：1.3 与契约 5.3 写明 rename 到 `/etc/` 可取回已隐藏的内联正文；代码不变。
 
 ---
 

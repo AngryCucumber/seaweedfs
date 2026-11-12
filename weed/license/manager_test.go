@@ -2049,3 +2049,27 @@ func TestManagerUnreachablePendingVoterDoesNotBlockImports(t *testing.T) {
 		t.Fatal("d is no longer pending")
 	}
 }
+
+// state.json is never written larger than a master reads at start: the
+// write fails and leaves the file a restart can load (8.23 item L6).
+func TestStateFileWriteLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), StateFileName)
+	small := &stateFile{ClusterID: testDeployment, Ledger: &LedgerSnapshot{Entries: []LedgerEntry{{Type: NodeFiler, Address: "f:8888"}}}}
+	if err := writeStateFile(path, small); err != nil {
+		t.Fatal(err)
+	}
+	saved := maxStateFileBytes
+	defer func() { maxStateFileBytes = saved }()
+	maxStateFileBytes = 1024
+	big := &stateFile{ClusterID: testDeployment, Ledger: &LedgerSnapshot{}}
+	for i := 0; i < 50; i++ {
+		big.Ledger.Entries = append(big.Ledger.Entries, LedgerEntry{Type: NodeVolumeServer, Address: fmt.Sprintf("10.0.0.%d:8080", i)})
+	}
+	if err := writeStateFile(path, big); err == nil {
+		t.Fatal("wrote a state.json larger than the read limit")
+	}
+	got, err := readStateFile(path)
+	if err != nil || len(got.Ledger.Entries) != 1 {
+		t.Fatalf("after the refused write: %+v %v", got, err)
+	}
+}

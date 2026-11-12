@@ -81,7 +81,7 @@
    weed master -mdir=/data/master -peers=<...> -license.file=/etc/massdb/cert.jws
    ```
 
-`-license.file` 只在启动时把证书写入本地状态，已应用或已被更高序号取代的文件会被跳过；之后续期一律走导入（第 6 节），不必改启动参数。`-peers` 的数量不能超过证书的 `max_master_nodes`。
+`-license.file` 只在启动时把证书写入本地状态，已应用或已被更高序号取代的文件会被跳过；之后续期一律走导入（第 6 节），不必改启动参数。但文件只要留在启动参数里，每次启动都必须可读、可验签：文件丢了、换了二进制后验不过，master 都会退出，即使 `state.json` 里已有更高序号的证书；不再需要时从启动参数里去掉（goraft 例外：本地已有证书时才可以去掉，见第 10 节）。`-peers` 的数量不能超过证书的 `max_master_nodes`。
 
 docker-compose 参考 [local-license-compose.yml](../docker/compose/local-license-compose.yml)，文件头写有同样的步骤（`docker compose run --rm master0 license.init -mdir=/data` 等）。
 
@@ -257,6 +257,7 @@ echo "license.show" | weed shell -master=<master>:9333
 ## 13. 状态目录恢复
 
 - **单台 master 丢失 `<mdir>/license/`**：用证书里的 `deployment_id` 执行 `weed license.init -mdir=<dir> -clusterId=<deployment_id>`，再带 `-license.file` 启动（goraft 每次启动都要求本地已有证书）。leader 每 5 秒向全部 master 推送一次授权状态，它加入后 5 秒内拿到最新的证书与内部读令牌，即使 `-license.file` 还是旧序号（2026-11-12 起；此前 leader 在同一任期内不再推给确认过的 master）；账本随下一批变更送达，切主对账时新 leader 也会取各台中版本最新的一份。
+- **证书已过期时**：上面两种恢复都要导入证书，而过期证书不能导入（`LICENSE_EXPIRED`），所以要先拿到续期证书，再用它恢复或替换 master；手里只有过期证书的 goraft master 丢了状态目录就起不来。
 - **全部 master 丢失**：用证书里的 `deployment_id` 在每台执行 `weed license.init -mdir=<dir> -clusterId=<deployment_id>`，再以 `-license.file` 启动。成员账本随 volume 与 filer 重新注册重建。丢失状态不会换来免费额度（无证书时额度为 0）。
 
 ## 附录 A：授权状态（`GET /license` 的 `status`、读取 403 的 `reason`）

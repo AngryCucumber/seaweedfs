@@ -16,10 +16,14 @@ const (
 	// StateDirName is the license directory under the master -mdir.
 	StateDirName = "license"
 	// StateFileName holds a master's license state, clock and ledger.
-	StateFileName     = "state.json"
-	stateSchema       = 1
-	maxStateFileBytes = 64 << 20
+	StateFileName = "state.json"
+	stateSchema   = 1
 )
+
+// maxStateFileBytes is the largest state.json a master reads, and writes:
+// a larger file would stop the master at its next start (8.23 item L6).
+// Tests lower it.
+var maxStateFileBytes = 64 << 20
 
 // State is the license state replicated between masters
 // (master_pb.LicenseState). Certificates are raw compact JWS.
@@ -56,7 +60,7 @@ func readStateFile(path string) (*stateFile, error) {
 		return nil, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxStateFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxStateFileBytes)+1))
 	if err != nil {
 		return nil, err
 	}
@@ -81,6 +85,9 @@ func writeStateFile(path string, s *stateFile) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(data) > maxStateFileBytes {
+		return fmt.Errorf("%s would be %d bytes, larger than the %d bytes a master reads at start; the file is left as it was", path, len(data), maxStateFileBytes)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
