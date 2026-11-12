@@ -39,7 +39,6 @@ func (i *FileHandleToInode) FindFileHandle(inode uint64) (fh *FileHandle, found 
 
 func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *filer_pb.Entry) *FileHandle {
 	i.Lock()
-	defer i.Unlock()
 	fh, found := i.inode2fh[inode]
 	if !found {
 		fh = newFileHandle(wfs, FileHandleId(util.RandomUint64()), inode, entry)
@@ -48,14 +47,22 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	} else {
 		fh.counter++
 	}
+	i.Unlock()
 	// A handle reused by a new open takes the new entry under the entry
 	// lock: uploads of the handle add chunks to the entry and its chunk
-	// group under the read lock (addUploadedChunk).
-	fh.entryLock.Lock()
+	// group under the read lock (addUploadedChunk). Reads hold that lock
+	// across the network, so it is taken only for a different entry and
+	// after the table lock is released: the open of a file with a handle
+	// passes the handle's own entry (maybeReadEntry) and does not wait,
+	// and no open waits for the reads of another file (8.23 item M2). The
+	// counter taken above keeps the handle from being released meanwhile.
 	if fh.GetEntry().GetEntry() != entry {
-		fh.SetEntry(entry)
+		fh.entryLock.Lock()
+		if fh.GetEntry().GetEntry() != entry {
+			fh.SetEntry(entry)
+		}
+		fh.entryLock.Unlock()
 	}
-	fh.entryLock.Unlock()
 	return fh
 }
 

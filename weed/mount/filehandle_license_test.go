@@ -1325,3 +1325,55 @@ func TestTruncateWithoutHandleKeepsMetaCacheSize(t *testing.T) {
 		}
 	}
 }
+
+// Reads hold the entry lock of their handle across the network. A new open
+// of that file does not wait for them, and an open that brings a different
+// entry waits for this file's reads only, not holding up other files
+// (8.23 item M2).
+func TestOpenDuringSlowRead(t *testing.T) {
+	wfs := testWFS(t)
+	fh := wfs.testOpen("/d/a", &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}})
+	other := wfs.testOpen("/d/b", &filer_pb.Entry{Name: "b", Attributes: &filer_pb.FuseAttributes{FileMode: 0644}})
+	within := func(what string, fn func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { fn(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s waited for a read of /d/a", what)
+		}
+	}
+
+	fh.entryLock.RLock() // a read of /d/a on the network
+	within("a new open of /d/a", func() {
+		_, _, entry, _ := wfs.maybeReadEntry(fh.inode)
+		if wfs.fhMap.AcquireFileHandle(wfs, fh.inode, entry) != fh {
+			t.Error("the open did not reuse the handle")
+		}
+	})
+	changed := &filer_pb.Entry{Name: "a", Attributes: &filer_pb.FuseAttributes{FileMode: 0600}}
+	set := make(chan struct{})
+	go func() {
+		wfs.fhMap.AcquireFileHandle(wfs, fh.inode, changed)
+		close(set)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-set:
+		t.Fatal("the entry was replaced under a read")
+	default:
+	}
+	within("an open of /d/b", func() {
+		wfs.fhMap.AcquireFileHandle(wfs, other.inode, other.GetEntry().GetEntry())
+		wfs.fhMap.ReleaseByInode(other.inode)
+	})
+	fh.entryLock.RUnlock()
+	<-set
+	if fh.GetEntry().GetEntry() != changed {
+		t.Fatal("the open did not set its entry")
+	}
+	if fh.counter != 3 {
+		t.Fatalf("counter %d, want 3", fh.counter)
+	}
+}

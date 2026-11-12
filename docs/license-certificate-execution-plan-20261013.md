@@ -1169,6 +1169,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 1 实施（2026-11-12）：** `filer.go` 的 `setOrLoadFilerStoreSignature`：没有签名时先经 `BootstrapSince(now − LogFlushInterval)` 写切点、再生成并写签名，返回 fresh；已有签名时加载，切点键存在（且非空）也返回 fresh。`FinishBootstrap` 只删切点。`MaybeBootstrapFromOnePeer` 先经 `GetFilerConfiguration` 取对端签名，与自己相同时记日志后返回 nil，不做 BFS。新增 `AdoptStoredSignature`，`filer_server.go` 在 `AggregateFromPeers` 前调用（fresh 与否都调用）。M1：引导上下文封装为 `bootstrapGate`（`filer_license.go`），`start` 在 `ListExistingPeerUpdates` 返回后创建上下文并登记 cancel，`done` 撤销登记；`OnLicenseReject` 只取消登记中的那一个。残余：从收到首帧到 `start` 之间（一次 `ListClusterNodes`）到达的拒绝不会立即中止引导，引导按 5 分钟上限失败。单测：`TestSharedStoreFreshFilersShareSignature`（两个 filer 在同一全新存储上签名相同、切点相同，跟随签名相同的对端不 BFS、不回放旧事件）、`TestAdoptStoredSignature`、`TestSetStoreResumesCutWithoutSignature`（旧版本留下"有切点无签名"的存储）、`TestBootstrapGate`；`TestBootstrapFreshStoreUntilFinished` 与 `TestBootstrapReplaysFromCut` 改为签名立即落库、切点取自 `SetStore`。前四个在修复前的代码上失败。
 
+**方案 2 实施（2026-11-12）：** `filehandle_map.go` 的 `AcquireFileHandle` 在表锁内只查找或创建句柄、`counter++`，释放表锁后才比较 entry 指针，不同时在 `entryLock` 写锁下复核并 `SetEntry`。8.22 方案 7 的锁序"句柄表锁 → `entryLock`"在这一处改为不嵌套；`invalidateHandle` 仍是"句柄锁 → `entryLock`"。单测 `TestOpenDuringSlowRead`：持 `/d/a` 的 `entryLock` 读锁模拟在途读取，`maybeReadEntry` + `AcquireFileHandle` 的 reopen 立即返回；带新 entry 的 open 等待该读取，期间 `/d/b` 的 open 与释放不受影响。修复前在第一步等满 2 秒失败；`TestSetEntryDuringUploads` 与 mount 全包 `-race` 通过。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）
