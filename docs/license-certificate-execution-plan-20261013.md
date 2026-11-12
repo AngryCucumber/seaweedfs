@@ -1186,6 +1186,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 8 实施之二，L3（2026-11-12）：** `ownMetaEvent` 不再因为文件有打开的句柄就放弃：下载标记只由无句柄的 `cacheRemoteEntry` 写下，此后打开的句柄取的正是 meta cache 里已保存的条目，事件对它同样跳过；经句柄的下载不写标记，仍由 `invalidateHandle` 的 `ownCacheEvent` 处理。标记超过 `remoteDownloadMarkTTL`（1 分钟）即作废删除，不再吞掉别的客户端的缓存事件。单测 `TestTruncateWithoutHandleThenOpen`：无句柄截断到 3、打开、再到达下载事件，meta cache 与句柄都保持 3；过期标记下的下载事件照常生效（大小 5）。修复前 meta cache 被改回 5。
 
+**方案 8 实施之三，L4（2026-11-12）：** `retryPromotions` 对每个待提升的 master 先经 `probePeer` 在操作锁外推一次授权状态（`peerRPCTimeout` 3 秒），确认后才调用 `JoinMaster`；不应答的直接跳过，等下一轮。`RetryPromotion`（对端重连时触发）不变。单测 `TestManagerUnreachablePendingVoterDoesNotBlockImports`：d 留作待提升且一直不应答，leader 持续 tick 期间 6 次幂等导入最长不超过 1 秒，d 仍在待提升集合；修复前最长 4.95 秒。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）

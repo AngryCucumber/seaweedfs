@@ -1994,3 +1994,58 @@ func TestManagerOneInstancePerAddress(t *testing.T) {
 		a.DisconnectNode(typ, addr)
 	}
 }
+
+// A master to be promoted that does not answer does not hold the operation
+// lock: imports meanwhile take as long as without it (8.23 item L4).
+func TestManagerUnreachablePendingVoterDoesNotBlockImports(t *testing.T) {
+	c := newFakeCluster(t, "a", "b", "c")
+	c.startAll()
+	c.elect("a")
+	a := c.m("a")
+	cert := certRaw(t, 1, withLimits(5, 1, 1))
+	if _, err := a.Import(cert); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	err := a.JoinMaster(ctx, "d", "d", true) // d never answers
+	cancel()
+	if err == nil {
+		t.Fatal("d confirmed without answering")
+	}
+
+	stop := make(chan struct{})
+	ticks := make(chan struct{})
+	go func() {
+		defer close(ticks)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+				c.now.Add(int64(retryInterval / time.Second))
+				a.tick()
+			}
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	var worst time.Duration
+	for i := 0; i < 6; i++ {
+		begin := time.Now()
+		if _, err := a.Import(cert); err != nil {
+			t.Fatal(err)
+		}
+		worst = max(worst, time.Since(begin))
+		time.Sleep(100 * time.Millisecond)
+	}
+	close(stop)
+	<-ticks
+	if worst > time.Second {
+		t.Fatalf("an idempotent import took %v while d was pending", worst)
+	}
+	a.mu.Lock()
+	_, pending := a.pendingVoters["d"]
+	a.mu.Unlock()
+	if !pending {
+		t.Fatal("d is no longer pending")
+	}
+}

@@ -3,6 +3,7 @@ package license
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -530,6 +531,15 @@ func (m *Manager) retryPromotions() {
 	go func() {
 		defer m.promoteRun.Store(false)
 		for id, addr := range pending {
+			// JoinMaster holds the operation lock while it waits for the
+			// master to confirm; imports, master removals and reconciles
+			// would wait behind a master that does not answer for almost
+			// all of the time. A push outside the lock tells first whether
+			// it answers (8.23 item L4).
+			if err := m.probePeer(id); err != nil {
+				glog.V(1).Infof("license: master %s to be promoted does not answer: %v", id, err)
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), retryInterval)
 			if err := m.JoinMaster(ctx, id, addr, true); err != nil {
 				glog.V(1).Infof("license: promoting master %s again: %v", id, err)
@@ -537,6 +547,25 @@ func (m *Manager) retryPromotions() {
 			cancel()
 		}
 	}()
+}
+
+// probePeer pushes the license state to a master once, outside the
+// operation lock, and reports whether it confirmed it.
+func (m *Manager) probePeer(id string) error {
+	term, err := m.leaderTerm()
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	st := m.stateLocked()
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), peerRPCTimeout)
+	defer cancel()
+	res := m.push(ctx, LeaderInfo{Address: m.self, Term: term}, []string{id}, &st, nil)
+	if !res.ok[id] {
+		return errors.New(res.failed[id])
+	}
+	return nil
 }
 
 // RetryPromotion promotes id again if JoinMaster left it a nonvoter to be
