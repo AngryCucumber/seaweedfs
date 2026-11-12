@@ -987,8 +987,14 @@ func (m *Manager) replicateLedger(term uint64) {
 	}()
 }
 
-// pushPending re-sends the license state to members that have not
-// confirmed the current revision, e.g. after a partial commit or restart.
+// pushPending sends the license state to every member once per
+// retryInterval, e.g. after a partial commit or restart. Members that
+// confirmed it earlier are included: one may have lost its state since (a
+// restored <mdir>/license, a hashicorp member starting empty) and would
+// otherwise stay behind for the rest of the term while voters_acked still
+// lists it (8.23 item M3). A member that holds the state applies nothing
+// and does not write (ApplySync). The confirmations follow the latest
+// push: a member that failed it is pending again.
 func (m *Manager) pushPending(term uint64) {
 	m.mu.Lock()
 	if m.timeNow().Sub(m.lastPush) < retryInterval {
@@ -1000,10 +1006,6 @@ func (m *Manager) pushPending(term uint64) {
 		m.acked, m.ackedTerm = map[string]uint64{}, term
 	}
 	st, rev := m.stateLocked(), m.rev
-	acked := make(map[string]bool, len(m.acked))
-	for p, r := range m.acked {
-		acked[p] = r == rev
-	}
 	m.mu.Unlock()
 	mem, err := m.raft.Membership()
 	if err != nil {
@@ -1011,7 +1013,7 @@ func (m *Manager) pushPending(term uint64) {
 	}
 	var targets []string
 	for _, id := range mem.all() {
-		if id != m.self && !acked[id] {
+		if id != m.self {
 			targets = append(targets, id)
 		}
 	}
@@ -1028,9 +1030,13 @@ func (m *Manager) pushPending(term uint64) {
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.ackedTerm == term {
+		// A newer revision is pushed in the next round.
+		if m.ackedTerm == term && m.rev == rev {
 			for p := range res.ok {
 				m.acked[p] = rev
+			}
+			for p := range res.failed {
+				delete(m.acked, p)
 			}
 		}
 	}()

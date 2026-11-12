@@ -1173,6 +1173,8 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 **方案 3 实施（2026-11-12）：** `ReadUrlAsStreamWithHeader` 的读循环读到 `LimitReader` 的 EOF 时，若响应是 gzip，把 gzip 读取器剩余部分读进 `io.Discard`，尾部校验失败按可重试错误返回。单测 `TestReadFullChunkChecksGzipTrailer`（`util/http`，新文件）：needle 等于 size 的 100 B、64 KiB、4 MiB 与原地截断的 200000→64 KiB、5→3 B，各一份正常、一份 CRC 损坏；修复前 64 KiB、4 MiB 与两种截断共 4 例漏检（截断过的分块自 `0c7389eda` 起从未校验），修复后全部报错，正常数据只交付前 size 字节。`TestStreamChunkTruncatedInPlace` 不变、通过。
 
+**方案 4 实施（2026-11-12）：** `pushPending` 每 `retryInterval` 向除自己以外的全部成员推送当前状态；推送期间 `rev` 未变时，成功的成员记为已确认，失败或持有其他状态的成员删除确认记录（`ahead` 仍经 `adoptAhead`）。接收方 `ApplySync` 无变化时只走 `ensureDurable`，已落盘则不写。单测 `TestManagerResyncsFollowerThatLostState`（由审查单测改写）：c 按手册第 13 节恢复并带旧序号 `-license.file` 启动，一次推送后持有序号 2 与 32 字节内部令牌、列入 `voters_acked`；c 不可达时一次推送后移出；b 以空目录启动后同样追上；a 下线后 b 当选仍是序号 2。修复前在第一次推送后失败（c 仍是序号 1、令牌 0 字节）。手册第 13 节与 `voters_acked` 一行同步修正。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）

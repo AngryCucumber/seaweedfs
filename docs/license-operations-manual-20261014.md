@@ -146,7 +146,7 @@ echo "license.show" | weed shell -master=<master>:9333
 | `expires_at`、`days_remaining` | 生效证书的到期时间与剩余天数 |
 | `nodes` | 三类节点的 `online`、`grace`、`limit` |
 | `grace_nodes` | 宽限中的节点：`type`、`address`、`last_seen`、`release_at`（第 7 节） |
-| `voters_acked` / `voters_pending` | 只在 leader 上有值：已确认、未确认当前授权状态的 master |
+| `voters_acked` / `voters_pending` | 只在 leader 上有值：在 leader 最近一次推送（每 5 秒）中确认、未确认当前授权状态的 master |
 
 导入后 volume 与 filer 在一个心跳周期（约 5 秒）内生效。
 
@@ -254,7 +254,7 @@ echo "license.show" | weed shell -master=<master>:9333
 
 ## 13. 状态目录恢复
 
-- **单台 master 丢失 `<mdir>/license/`**：用证书里的 `deployment_id` 执行 `weed license.init -mdir=<dir> -clusterId=<deployment_id>`，再带 `-license.file` 启动（goraft 每次启动都要求本地已有证书）。它加入后，leader 会把最新的授权状态与账本推送给它。
+- **单台 master 丢失 `<mdir>/license/`**：用证书里的 `deployment_id` 执行 `weed license.init -mdir=<dir> -clusterId=<deployment_id>`，再带 `-license.file` 启动（goraft 每次启动都要求本地已有证书）。leader 每 5 秒向全部 master 推送一次授权状态，它加入后 5 秒内拿到最新的证书与内部读令牌，即使 `-license.file` 还是旧序号（2026-11-12 起；此前 leader 在同一任期内不再推给确认过的 master）；账本随下一批变更送达，切主对账时新 leader 也会取各台中版本最新的一份。
 - **全部 master 丢失**：用证书里的 `deployment_id` 在每台执行 `weed license.init -mdir=<dir> -clusterId=<deployment_id>`，再以 `-license.file` 启动。成员账本随 volume 与 filer 重新注册重建。丢失状态不会换来免费额度（无证书时额度为 0）。
 
 ## 附录 A：授权状态（`GET /license` 的 `status`、读取 403 的 `reason`）

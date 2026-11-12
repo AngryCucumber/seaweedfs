@@ -1782,3 +1782,89 @@ func TestManagerReconcileDisconnectDuringReconcile(t *testing.T) {
 		t.Fatalf("%d streams held, want v2 only", n)
 	}
 }
+
+// A follower that confirmed the license state and lost it later gets it
+// again from the leader in the same term, and voters_acked follows the
+// latest push (8.23 item M3).
+func TestManagerResyncsFollowerThatLostState(t *testing.T) {
+	c := newFakeCluster(t, "a", "b", "c")
+	c.startAll()
+	c.elect("a")
+	a := c.m("a")
+	old := certRaw(t, 1, nil)
+	if _, err := a.Import(old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Import(certRaw(t, 2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if newestSeq(c.m("c")) != 2 {
+		t.Fatal("setup: c must hold 2")
+	}
+	push := func() {
+		waitFor(t, "the previous push", func() bool { return !a.pushRun.Load() })
+		c.now.Add(int64(retryInterval / time.Second))
+		a.tick()
+		waitFor(t, "the push", func() bool { return !a.pushRun.Load() })
+	}
+	acked := func(id string) bool {
+		for _, v := range a.Status().VotersAcked {
+			if v == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	// c restores <mdir>/license by the manual (section 13), with the old
+	// certificate still on its command line.
+	file := filepath.Join(t.TempDir(), "license.jws")
+	if err := os.WriteFile(file, old, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(c.dirs["c"], StateDirName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitState(c.dirs["c"], testDeployment); err != nil {
+		t.Fatal(err)
+	}
+	c.start("c", func(o *ManagerOption) { o.LicenseFile = file })
+	if newestSeq(c.m("c")) != 1 {
+		t.Fatalf("setup: restored c holds %d", newestSeq(c.m("c")))
+	}
+	push()
+	if newestSeq(c.m("c")) != 2 || len(c.m("c").State().InternalReadKey) != InternalKeySize {
+		t.Fatalf("c after a push: sequence %d, key %d bytes", newestSeq(c.m("c")), len(c.m("c").State().InternalReadKey))
+	}
+	if !acked("c") {
+		t.Fatalf("voters_acked %v", a.Status().VotersAcked)
+	}
+
+	// A member the push does not reach is pending again.
+	c.setDown(true, "c")
+	push()
+	if acked("c") {
+		t.Fatalf("voters_acked %v lists an unreachable c", a.Status().VotersAcked)
+	}
+	c.setDown(false, "c")
+
+	// b starts with no license directory at all (a hashicorp member).
+	if err := os.RemoveAll(filepath.Join(c.dirs["b"], StateDirName)); err != nil {
+		t.Fatal(err)
+	}
+	c.start("b", nil)
+	push()
+	if newestSeq(c.m("b")) != 2 || c.m("b").State().ClusterID != testDeployment {
+		t.Fatalf("b after a push: sequence %d, cluster %q", newestSeq(c.m("b")), c.m("b").State().ClusterID)
+	}
+	if !acked("b") || !acked("c") {
+		t.Fatalf("voters_acked %v", a.Status().VotersAcked)
+	}
+
+	// Without a, the cluster keeps sequence 2.
+	c.setDown(true, "a")
+	c.elect("b")
+	if newestSeq(c.m("b")) != 2 {
+		t.Fatalf("new leader b holds %d", newestSeq(c.m("b")))
+	}
+}
