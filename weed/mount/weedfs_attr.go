@@ -55,6 +55,11 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		fhActiveLock := fh.wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		entry = fh.GetEntry().GetEntry()
+	} else if size, ok := input.GetSize(); ok && size > 0 && entry.ContentHidden {
+		// The entry comes from the meta cache, which may be older than a
+		// renewal: the filer is asked before the size changes, as a flush
+		// asks (8.24 item N5).
+		entry = wfs.refetchHiddenByPath(path, entry)
 	}
 	// The content of a remote-only file is cached before its size changes,
 	// so the change applies to it like to any chunked file.

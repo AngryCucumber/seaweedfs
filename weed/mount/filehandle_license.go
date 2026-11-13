@@ -9,6 +9,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // readRetryInterval is the least time between two attempts to leave the
@@ -231,6 +232,33 @@ func (fh *FileHandle) refetchHiddenEntry(f *readFailure) error {
 		glog.V(1).Infof("update meta cache %s: %v", fullPath, err)
 	}
 	return nil
+}
+
+// refetchHiddenByPath looks up again an entry of the meta cache whose
+// content is hidden, for a size change made without a handle: the filer
+// refuses a hidden entry with another size (CONTENT_HIDDEN), and after a
+// renewal it shows the content, which no handle of this file has asked for
+// yet. It returns the filer's entry, also put into the meta cache, or entry
+// itself while the filer still hides the content or cannot be asked.
+func (wfs *WFS) refetchHiddenByPath(path util.FullPath, entry *filer_pb.Entry) *filer_pb.Entry {
+	fresh, err := lookupEntry(wfs, path)
+	if err != nil {
+		glog.V(1).Infof("look up %s again: %v", path, err)
+		return entry
+	}
+	if fresh == nil || fresh.ContentHidden {
+		return entry
+	}
+	dir, _ := path.DirAndName()
+	cached := wfs.localEntryFromFiler(dir, fresh)
+	if err := wfs.metaCache.UpdateEntry(context.Background(), cached); err != nil {
+		glog.V(1).Infof("update meta cache %s: %v", path, err)
+	}
+	if fresh.Attributes == nil {
+		fresh.Attributes = &filer_pb.FuseAttributes{}
+	}
+	fresh.Attributes.FileSize = filer.FileSize(fresh)
+	return fresh
 }
 
 // localEntryFromFiler returns the meta cache entry for an entry fetched

@@ -1485,3 +1485,64 @@ func TestTruncateWithoutHandleThenOpen(t *testing.T) {
 		t.Fatalf("an expired mark hid a download by another client: %+v %v", cached, err)
 	}
 }
+
+// A size change by path, without a handle, of a file whose content is
+// hidden in the meta cache asks the filer for the entry first, as a flush
+// does: after a renewal the saved entry carries the content cut to the new
+// size, where the hidden entry with another size is one the filer refuses
+// with CONTENT_HIDDEN (8.24 item N5).
+func TestTruncateWithoutHandleRefetchesHiddenEntry(t *testing.T) {
+	defer func() { lookupEntry = filer_pb.GetEntry }()
+	var lookups atomic.Int32
+	shown := true
+	lookupEntry = func(filer_pb.FilerClient, util.FullPath) (*filer_pb.Entry, error) {
+		lookups.Add(1)
+		if !shown {
+			return hiddenEntry("a", 5), nil
+		}
+		return &filer_pb.Entry{Name: "a", Content: []byte("hello"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5}}, nil
+	}
+	wfs, stub := testFlushWFS(t)
+	ctx := context.Background()
+	if err := wfs.metaCache.InsertEntry(ctx, filer.FromPbEntry("/d", hiddenEntry("a", 5))); err != nil {
+		t.Fatal(err)
+	}
+	inode := wfs.inodeToPath.Lookup("/d/a", time.Now().Unix(), false, false, 0, true)
+	setSizeByPath := func(size uint64) {
+		t.Helper()
+		in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: inode}, Valid: fuse.FATTR_SIZE, Size: size}}
+		if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+			t.Fatalf("truncate to %d without a handle: %v", size, code)
+		}
+	}
+	setSizeByPath(3)
+	if e := stub.entry(); e == nil || e.ContentHidden || string(e.Content) != "hel" || e.Attributes.FileSize != 3 {
+		t.Fatalf("saved after the renewal: %+v", e)
+	}
+	if cached, err := wfs.metaCache.FindEntry(ctx, "/d/a"); err != nil || cached.ContentHidden || string(cached.Content) != "hel" {
+		t.Fatalf("meta cache %+v %v", cached, err)
+	}
+	if n := lookups.Load(); n != 1 {
+		t.Fatalf("%d lookups", n)
+	}
+
+	// A change of mode alone is a metadata update the filer merges: no lookup.
+	if err := wfs.metaCache.UpdateEntry(ctx, filer.FromPbEntry("/d", hiddenEntry("a", 5))); err != nil {
+		t.Fatal(err)
+	}
+	in := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: inode}, Valid: fuse.FATTR_MODE, Mode: 0600}}
+	if code := wfs.SetAttr(nil, in, &fuse.AttrOut{}); code != fuse.OK {
+		t.Fatalf("chmod: %v", code)
+	}
+	if e := stub.entry(); e == nil || !e.ContentHidden || lookups.Load() != 1 {
+		t.Fatalf("chmod of a hidden entry: saved %+v, %d lookups", e, lookups.Load())
+	}
+
+	// While the filer still hides the content, the hidden entry is sent as
+	// before (and refused there).
+	shown = false
+	setSizeByPath(2)
+	if e := stub.entry(); e == nil || !e.ContentHidden || e.Attributes.FileSize != 2 {
+		t.Fatalf("saved while still hidden: %+v", e)
+	}
+}
