@@ -226,6 +226,7 @@ echo "license.show" | weed shell -master=<master>:9333
 | filer 启动后 HTTP 端口一直不监听 | 冷启动即被拒，卡在等待 master；看 filer 日志 `license: master refused this filer`，处理同上 |
 | 新 filer 启动即退出：`bootstrap from <peer> stopped: master refused this filer`，或 `the peer still hides content after 5m0s` | 新 filer 从已有 filer 复制命名空间时拿不到内部读令牌：前者是复制进行中 master 拒绝了本 filer（名额用尽，处理同上；复制开始前、等待 master 时的拒绝不会让它退出，被准入后照常复制，2026-11-12 起），后者是 5 分钟内没从 master 收到令牌（master 不可达或仍是旧版）。排除后直接重启即可，复制从上次的切点继续，存储不必清空（2026-10-25 起） |
 | 新 filer 启动即退出：`the peer's metadata log starts on <日期>, after the bootstrap cut ... empty this filer's store and start again` | 上次未完成的复制距今太久，对端 `/topics/.system/log` 里切点那天及之前的目录已被删除，期间的删除无法回放。清空本 filer 的存储（leveldb 目录或库表）后重启，重新复制 |
+| 新 filer 启动时日志 `bootstrap from <peer>: ... waiting for the peer to serve`，或 5 分钟后以 `the peer does not answer after 5m0s` 退出 | 新 filer 要先向最早注册的 filer 取存储签名，而它还没开始服务（filer 先向 master 注册、之后才监听 gRPC，多台同时启动时常见），每秒重问一次，对方起来后自动继续。5 分钟仍连不上才退出：检查那台 filer 是否在运行、gRPC 端口是否可达，恢复后重启本 filer（2026-11-13，计划 8.24 N1） |
 | 读取 403，原因 `NO_LICENSE` | 从未导入证书，导入即可 |
 | 读取 403，原因 `EXPIRED` | 证书到期，导入续期证书 |
 | 读取 403，原因 `NOT_YET_VALID` | 证书尚未生效且没有可用的旧证书；等到 `not_before` 或签发立即生效的证书 |

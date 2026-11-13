@@ -438,3 +438,124 @@ func TestSetStoreResumesCutWithoutSignature(t *testing.T) {
 		t.Fatalf("signature %x %v", id, err)
 	}
 }
+
+// Fresh filers on one shared store are admitted at about the same time.
+// The later one finds the earliest in the master's list before that one
+// serves gRPC (it registers with the master first): it waits for it
+// instead of failing, and then finds it on the same store (8.24 item N1).
+func TestBootstrapWaitsForPeerToServe(t *testing.T) {
+	interval := filer.BootstrapPeerRetryInterval
+	filer.BootstrapPeerRetryInterval = 20 * time.Millisecond
+	defer func() { filer.BootstrapPeerRetryInterval = interval }()
+
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := newBootstrapFiler(t, store)
+	b, freshB := newBootstrapFiler(t, store)
+	if !freshB {
+		t.Fatal("b is not fresh while a's bootstrap is unfinished")
+	}
+
+	// The earliest filer, a, is registered but does not listen yet.
+	reserved, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := reserved.Addr().(*net.TCPAddr).Port
+	reserved.Close()
+	peerAddr := pb.NewServerAddress("127.0.0.1", port-10000, port)
+	var peer atomic.Pointer[bootstrapPeer]
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		listener, err := net.Listen("tcp", reserved.Addr().String())
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		p := &bootstrapPeer{signature: a.Signature}
+		server := grpc.NewServer()
+		filer_pb.RegisterSeaweedFilerServer(server, p)
+		t.Cleanup(server.Stop)
+		peer.Store(p)
+		go server.Serve(listener)
+	}()
+
+	self := pb.ServerAddress("127.0.0.1:8888")
+	nodes := []*master_pb.ClusterNodeUpdate{
+		{Address: string(peerAddr), CreatedAtNs: 1, IsAdd: true},
+		{Address: string(self), CreatedAtNs: 2, IsAdd: true},
+	}
+	since, _ := b.BootstrapSince(time.Now())
+	if err := b.MaybeBootstrapFromOnePeer(context.Background(), self, nodes, since); err != nil {
+		t.Fatalf("bootstrap while the earliest filer was starting: %v", err)
+	}
+	if p := peer.Load(); p == nil || p.bfsCalls.Load() != 0 {
+		t.Fatalf("returned before the peer served, or copied a filer on the same store")
+	}
+
+	// A peer that never serves fails the bootstrap after the limit.
+	limit := filer.BootstrapRetryLimit
+	filer.BootstrapRetryLimit = 100 * time.Millisecond
+	defer func() { filer.BootstrapRetryLimit = limit }()
+	gone, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gonePort := gone.Addr().(*net.TCPAddr).Port
+	gone.Close()
+	nodes[0].Address = string(pb.NewServerAddress("127.0.0.1", gonePort-10000, gonePort))
+	err = b.MaybeBootstrapFromOnePeer(context.Background(), self, nodes, since)
+	if err == nil || !strings.Contains(err.Error(), "does not answer") {
+		t.Fatalf("bootstrap from a peer that never serves: %v", err)
+	}
+
+	// A refusal by the master stops the wait at once.
+	filer.BootstrapRetryLimit = limit
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(errors.New("master refused this filer: NODE_LIMIT_EXCEEDED filer 2/2"))
+	err = b.MaybeBootstrapFromOnePeer(ctx, self, nodes, since)
+	if err == nil || !strings.Contains(err.Error(), "NODE_LIMIT_EXCEEDED") {
+		t.Fatalf("bootstrap after a refusal: %v", err)
+	}
+}
+
+// Two filers found one store without a signature at the same moment and
+// both wrote their own. The one whose signature was overwritten takes the
+// stored one before it compares itself with its peer, so it does not copy
+// the namespace of a filer on the same store (8.24 item N2).
+func TestBootstrapAdoptsStoredSignatureFirst(t *testing.T) {
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	a, _ := newBootstrapFiler(t, store)
+	winner := a.Signature + 1
+	v := make([]byte, 4)
+	util.Uint32toBytes(v, uint32(winner))
+	if err := store.KvPut(ctx, []byte(filer.FilerStoreId), v); err != nil {
+		t.Fatal(err)
+	}
+
+	peer, peerAddr := startBootstrapPeer(t)
+	peer.mu.Lock()
+	peer.signature = winner
+	peer.entries = []*filer_pb.TraverseBfsMetadataResponse{
+		{Directory: "/", Entry: &filer_pb.Entry{Name: "d", IsDirectory: true}},
+	}
+	peer.mu.Unlock()
+	self := pb.ServerAddress("127.0.0.1:8888")
+	nodes := []*master_pb.ClusterNodeUpdate{{Address: string(peerAddr), CreatedAtNs: 1, IsAdd: true}}
+	since, _ := a.BootstrapSince(time.Now())
+	if err := a.MaybeBootstrapFromOnePeer(ctx, self, nodes, since); err != nil {
+		t.Fatal(err)
+	}
+	if n := peer.bfsCalls.Load(); n != 0 {
+		t.Fatalf("copied the namespace of a filer on the same store (%d traversals)", n)
+	}
+	if a.Signature != winner {
+		t.Fatalf("signature %d, want the stored %d", a.Signature, winner)
+	}
+}

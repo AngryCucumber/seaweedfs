@@ -17,6 +17,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -94,6 +96,9 @@ func NewFiler(masters pb.ServerDiscovery, grpcDialOption grpc.DialOption, filerH
 // A peer with this filer's store signature shares the store: there is
 // nothing to copy, and copying its namespace would write an older snapshot
 // over what other filers write meanwhile (8.23 item H1).
+//
+// A peer that does not serve gRPC yet is asked again every
+// BootstrapPeerRetryInterval within the same limit (8.24 item N1).
 func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAddress, existingNodes []*master_pb.ClusterNodeUpdate, since time.Time) (err error) {
 	if len(existingNodes) == 0 {
 		return
@@ -109,11 +114,20 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 	glog.V(0).Infof("bootstrap from %v clientId:%d, cut at %v", earliestNode.Address, f.UniqueFilerId, since)
 
 	deadline := time.Now().Add(BootstrapRetryLimit)
+	waitingForPeer := false
 	for {
-		shared := false
+		// Another filer on this store may have written its own signature
+		// at the same moment as this one (SetStore): the stored one is
+		// taken before the comparison with the peer, or a filer on the
+		// same store would be copied (8.24 item N2).
+		if err := f.AdoptStoredSignature(); err != nil {
+			return err
+		}
+		shared, notServing := false, false
 		err = pb.WithFilerClient(false, f.UniqueFilerId, pb.ServerAddress(earliestNode.Address), f.GrpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
 			conf, err := client.GetFilerConfiguration(ctx, &filer_pb.GetFilerConfigurationRequest{})
 			if err != nil {
+				notServing = status.Code(err) == codes.Unavailable
 				return fmt.Errorf("read the peer's store signature: %v", err)
 			}
 			if conf.Signature == f.Signature {
@@ -137,17 +151,34 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 			glog.V(0).Infof("bootstrap: %v shares this filer's store (%s %d), nothing to copy", earliestNode.Address, FilerStoreId, f.Signature)
 			return nil
 		}
-		if !errors.Is(err, filer_pb.ErrContentHidden) {
+		wait := BootstrapRetryInterval
+		switch {
+		case notServing:
+			// A filer registers with the master before it serves gRPC, so
+			// filers admitted at about the same time (a first deployment
+			// on one shared store, once the license is imported) find the
+			// earliest one in the master's list while it is still
+			// starting. It is asked again instead of failing the start
+			// (8.24 item N1).
+			if time.Now().After(deadline) {
+				return fmt.Errorf("bootstrap from %v: %v; the peer does not answer after %v", earliestNode.Address, err, BootstrapRetryLimit)
+			}
+			if !waitingForPeer {
+				glog.Warningf("bootstrap from %v: %v; waiting for the peer to serve", earliestNode.Address, err)
+				waitingForPeer = true
+			}
+			wait = BootstrapPeerRetryInterval
+		case !errors.Is(err, filer_pb.ErrContentHidden):
 			return err
-		}
-		if time.Now().After(deadline) {
+		case time.Now().After(deadline):
 			return fmt.Errorf("bootstrap from %v: %v; the peer still hides content after %v (no internal read token from the master; is this filer admitted?)", earliestNode.Address, err, BootstrapRetryLimit)
+		default:
+			glog.Warningf("bootstrap from %v: %v; retrying", earliestNode.Address, err)
 		}
-		glog.Warningf("bootstrap from %v: %v; retrying", earliestNode.Address, err)
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("bootstrap from %v stopped: %w", earliestNode.Address, context.Cause(ctx))
-		case <-time.After(BootstrapRetryInterval):
+		case <-time.After(wait):
 		}
 	}
 }
@@ -155,9 +186,12 @@ func (f *Filer) MaybeBootstrapFromOnePeer(ctx context.Context, self pb.ServerAdd
 var (
 	// BootstrapRetryInterval is how long a bootstrap waits before retrying
 	// when the peer hid inline content; BootstrapRetryLimit bounds the
-	// retries.
+	// retries, and the wait for a peer that does not serve yet.
 	BootstrapRetryInterval = 5 * time.Second
 	BootstrapRetryLimit    = 5 * time.Minute
+	// BootstrapPeerRetryInterval is how long a bootstrap waits before it
+	// asks a peer again that does not serve yet.
+	BootstrapPeerRetryInterval = time.Second
 )
 
 // FilerBootstrapSince is the store key holding the bootstrap cut of a store
