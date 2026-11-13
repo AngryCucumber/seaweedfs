@@ -178,6 +178,7 @@ echo "license.show" | weed shell -master=<master>:9333
 | 小文件内联正文（`-saveToFilerLimit>0`） | 元数据接口与 filer gRPC 中隐藏，`FileSize` 保留，HTTP 带 `X-MassDB-Content-Hidden` |
 | `filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` | 读取数据被拒；遇到隐藏正文或读不到分块的事件停在原位置（`filer.backup` 不再往下处理，`filer.sync` 每 5 秒重试该事件），目标端已有的文件保持原样，续期后从该位置续传（分块文件 2026-11-12 起；此前 local、gcs、azure、b2 目标会被截断或跳过、filer 目标会写入 403 报错，偏移照常前进）。`filer.backup -disableErrorRetry` 会跳过出错的事件，证书无效期间不要用。证书恰好在一个文件的两个分块之间到期时，该文件在目标端暂时不完整，续期后重放时重写 |
 | `fs.cat`、`filer.cat`、`fs.meta.save` | 报 `CONTENT_HIDDEN` 或 403，不输出不完整的内容 |
+| `weed download` | 报 `license denies reads` 并以 1 退出，不生成或改动输出文件（2026-11-13 起；此前把 403 报错存成以 fid 命名的文件并以 0 退出） |
 | `volume.fsck` | 含 manifest 的文件无法解析时中止并报错（避免把在用数据误判为孤儿），续期后再运行 |
 | `weed backup` | 报 `license: NO_LICENSE` 等原因 |
 | `volume.move`、`ec.encode`、`ec.balance` 等维护命令 | 正常（数据在 volume 之间用内部令牌传输） |

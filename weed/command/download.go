@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,10 +52,18 @@ func runDownload(cmd *Command, args []string) bool {
 	util.LoadSecurityConfiguration()
 	grpcDialOption := security.LoadClientTLS(util.GetViper(), "grpc.client")
 
+	denied := false
 	for _, fid := range args {
 		if e := downloadToFile(func(_ context.Context) pb.ServerAddress { return pb.ServerAddress(*d.server) }, grpcDialOption, fid, util.ResolvePath(*d.dir)); e != nil {
 			fmt.Println("Download Error: ", fid, e)
+			denied = denied || errors.Is(e, util_http.ErrLicenseDenied)
 		}
+	}
+	// A read the license denies is not a download: exit 1 instead of
+	// leaving the 403 body as the file and exiting 0 (plan 8.23, review).
+	// Other errors keep the upstream exit status.
+	if denied {
+		os.Exit(1)
 	}
 	return true
 }
@@ -69,6 +78,10 @@ func downloadToFile(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOpti
 		return err
 	}
 	defer util_http.CloseResponse(rc)
+	// Before the file is created or truncated.
+	if err := util_http.LicenseDenied(fileUrl, rc); err != nil {
+		return err
+	}
 	if filename == "" {
 		filename = fileId
 	}
@@ -121,6 +134,9 @@ func fetchContent(masterFn operation.GetMasterFn, grpcDialOption grpc.DialOption
 		return "", nil, e
 	}
 	defer util_http.CloseResponse(rc)
+	if e = util_http.LicenseDenied(fileUrl, rc); e != nil {
+		return "", nil, e
+	}
 	content, e = io.ReadAll(rc.Body)
 	return
 }

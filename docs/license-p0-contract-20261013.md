@@ -370,7 +370,7 @@ P3 修订：
 | shell `fs.meta.save`、`fs.meta.notify`、`filer.meta.backup` 的首轮遍历 | 遇到 `ContentHidden` 条目报错退出，不产出缺正文的转储或通知 |
 | mount 读（`mount/filehandle_read.go:57` 之前） | 条目 `ContentHidden` 时返回 `EIO`；失败态下距上次 ≥ 5 秒才用 `LookupDirectoryEntry` 重取，未隐藏则替换句柄条目并写回 meta cache 后正常读（single-flight，与 1.6 的 manifest 重解析共用节流）。原因：mount meta cache 与打开的句柄会无限期保留隐藏条目，续期不产生事件 |
 
-**仍是边界：** `other/java`（不在构建内）的读取方读到空正文；Java 客户端回写依赖 protobuf-java 保留未知字段（需在使用 Java 客户端的部署中验证）。能经 filer HTTP 写 `/etc/` 的用户可把内联正文放在豁免路径下经 gRPC 读回（`/etc` 写入在 filer 强制内联，`filer_server_handlers_write.go:113-115`）；豁免按条目当前路径判定、rename 不检查授权，已隐藏的内联文件 rename 到 `/etc/` 下即可读出（2026-11-12 写明，计划 8.23 L7）。证书有效期间已建立的订阅流在到期后的事件开始隐藏，到期前已发出的事件不追回。
+**仍是边界：** `other/java`（不在构建内）的读取方读到空正文；Java 客户端回写依赖 protobuf-java 保留未知字段（需在使用 Java 客户端的部署中验证）。能经 filer HTTP 写 `/etc/` 的用户可把内联正文放在豁免路径下经 gRPC 读回（`/etc` 写入在 filer 强制内联，`filer_server_handlers_write.go:113-115`）；豁免按条目当前路径判定、rename 不检查授权，已隐藏的内联文件 rename 到 `/etc/` 下即可读出（2026-11-12 写明，计划 8.23 L7）；rename 或硬链接到 `/topics/**/*.offset`、在 `/etc/` 下建硬链接同理（2026-11-13 写明，计划 8.23 审查补充）。证书有效期间已建立的订阅流在到期后的事件开始隐藏，到期前已发出的事件不追回。
 
 P3 修订：
 
