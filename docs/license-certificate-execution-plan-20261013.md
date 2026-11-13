@@ -121,7 +121,7 @@ v4 处理：只在只读 HTTP 接口（M1）隐藏，gRPC 面列为边界。部�
 - **配置不受影响：** `/etc/` 全部条目与 `/topics/` 下的 `topic.conf`、`*.offset` 豁免，IAM、熔断、filer.conf、远端映射、MQ 配置照常经 gRPC 读取。
 - **回写不丢正文：** `filer.proto` 的 `Entry` 加 `content_hidden = 13`。隐藏时出站副本 `Content` 置空并置标志；`CreateEntry/UpdateEntry` 收到带标志、正文为空且 chunks 与 `FileSize` 未变的条目时保留已有正文（S3 标签、`touch`、mount chmod/xattr/硬链接），无法确定字节的返回 `license: CONTENT_HIDDEN`，存储与事件日志里标志恒为 false。
 - **不返回伪造数据：** mount 对隐藏条目返回 `EIO` 并按 1.6 的节流重取；`ReadEntry`/`ReadInsideFiler`、`fs.cat`、`filer.cat` 报错而不是补零；`filer.sync`/`backup`/`meta.backup`/`remote.sync`/`remote.gateway` 经订阅选项 `FailOnHiddenContent` 停在事件处，`fs.meta.save`/`notify` 报错。
-- **filer 之间不隐藏：** 元数据聚合订阅（含自身）与新 filer 引导携带内部令牌；Replay 与引导遇到隐藏条目报错重试，不入库。引导的重试最多 5 分钟，引导进行中 master 拒绝本 filer 时立即失败（引导开始前的拒绝不算，被准入后照常引导）；全新存储在 `SetStore` 时先持久化引导切点 `filer.bootstrap.since`、再写 `filer.store.id`，存储在切点删除（引导成功）前都算未完成，重启后从同一切点继续；与本 filer 签名相同的对端是同一个共享存储，不复制；对端日志已不覆盖切点时明确失败（2026-10-25 修订，8.22 方案 9；2026-11-12 再修订，8.23 H1、M1）。
+- **filer 之间不隐藏：** 元数据聚合订阅（含自身）与新 filer 引导携带内部令牌；Replay 与引导遇到隐藏条目报错重试，不入库。引导的重试最多 5 分钟，引导进行中 master 拒绝本 filer 时立即失败（引导开始前的拒绝不算，被准入后照常引导）；全新存储在 `SetStore` 时先持久化引导切点 `filer.bootstrap.since`、再写 `filer.store.id`，存储在切点删除（引导成功）前都算未完成，重启后从同一切点继续；与本 filer 签名相同的对端是同一个共享存储，不复制（比较前先取库里的签名）；对端还没开始服务时每秒重问，同样不超过 5 分钟；对端日志已不覆盖切点时明确失败（2026-10-25 修订，8.22 方案 9；2026-11-12 再修订，8.23 H1、M1；2026-11-13 再修订，8.24 N1、N2）。
 - **`KvGet` 旁路：** 拒读态只放行 `Meta`、`sync.`、`backup.`、`remote.sync.` 前缀的同步偏移键（`backup.` 为 2026-10-25 补入，8.22 方案 2）。
 
 ### 1.6 独立 mount 对 manifest 文件的错误传播（v5 新增）
@@ -1222,6 +1222,37 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 - L3（虚拟机 FUSE）：本集群的 S3 网关作远端存储，`remote.configure` 与 `remote.mount` 挂上 20 个只在远端的对象（0 个分块、远端大小 12），经 FUSE 以 `truncate(2)`（Python `os.truncate`）不带句柄截断到 3 后立即打开，句柄保持 1.5 秒后再读一次并取大小。不加干预时下载事件总在 open 之前到达，修复前后都读到 3，测不出问题；于是先制造一批事件，找出 mount 订阅元数据的那条连接（接收字节增长最多），只对发往它的包加 1 秒 netem 延迟。在这个条件下，**`6fd94385a` 的修复本身也失败**：20 个文件全部先读到 3、事件到达后同一句柄变成 12（filer 上是 3）。原因是 filer 的 `NotifyUpdateEvent` 对每次更新都把 `NewParentPath` 设为条目所在目录，而 meta cache 只在 `NewParentPath == ""` 时询问 `ownMetaEvent`，所以 8.22 方案 11 引入的无句柄下载标记对真实事件从未生效；之前的单测用的是不带 `NewParentPath` 的合成事件。`d7a09bb30` 把"`NewParentPath` 等于事件目录"也当作原地更新，两个相关单测改用 filer 实际发出的事件（修复前失败）。重测：修复后 20 个文件全部是 3；修复前 20 个全部变成 12。标记过期一支（`remoteDownloadMarkTTL`）没有实测：留下一个 filer 不应答的标记，需要 meta cache 过期且该对象已被别处缓存，而那条事件到达时又会消耗掉标记，没能构造出自然的复现，只有单测。
 - L4（虚拟机，3 台 hashicorp master）：`cluster.raft.add -voter` 加入一个没有进程、且命名空间里 iptables 丢弃发往其 gRPC 端口全部包的地址，它停在待提升；之后每 1.5 秒在 leader 上做一次幂等导入，共 8 次。修复后每次约 2 毫秒，leader 记 13 次锁外探测；修复前 8 次中 6 次在 4.7–10.0 秒之间。
 - L6（本机）：单 master，额度 3/500000/10 的证书；停机后把 `state.json` 扩到 422061 条宽限中的 volume 账本（67108784 字节，比上限少 80 字节），重启加载成功；再让一台真实 volume 注册。修复后写入报 `would be 67108938 bytes, larger than the 67108864 bytes a master reads at start`，文件不变，重启 `VALID`；修复前文件被写成 67108938 字节，重启时 master 以 `Fatal` 退出。
+
+### 8.24 第十六轮修复的复核（2026-11-13，本会话）
+
+对 `0580ee981..557f60402` 的 14 个修复提交逐个读差异复核：原清单各项的修复逻辑成立，未发现热路径性能回归（leader 每 5 秒向各 master 推一次状态、接收方无变化不写盘；注册多两次 map 查询；整块读多一次状态码比较；flush 多一次原子读）。发现 5 项修复不完整或带来的问题，用户要求"确认可以复现并且是代码问题的再修"。每项先写出在当时代码上失败的单测，再修复：
+
+| # | 问题 | 复现 | 处理 |
+| --- | --- | --- | --- |
+| N1（高，实测后由中上调） | H1 的修复让共享库上的 filer 在切点键存在期间都算引导未完成，后注册的 filer 要先向最早注册者取签名。filer 先向 master 注册、`NewFilerServer` 返回后才监听 gRPC（`command/filer.go`），导入证书后几台 filer 几乎同时被准入，后者拨号时前者可能还没监听，`MaybeBootstrapFromOnePeer` 返回 `Unavailable`，`filer_server.go` 直接 `Fatalf`。只在首次部署、多台同时准入时出现，重启即恢复；实测 3 台 filer 时 8 轮中 6 轮出现（见下） | `TestBootstrapWaitsForPeerToServe`：修复前 1 毫秒内返回 `connection refused` | 已修 |
+| N2（低） | `AdoptStoredSignature` 在引导之后才调用。两台 filer 在同一时刻各写签名时，被覆盖的一方用旧的内存签名与对端比较，把同库的对端当成非共享存储做一次全量复制 | `TestBootstrapAdoptsStoredSignatureFirst`：修复前对同库对端做了 1 次遍历 | 已修 |
+| N3（低） | filer sink 的 `replicateChunks` 各分块并发、共用一个 `err`（上游写法）：后完成的成功分块把先前分块的授权拒读清掉，条目带着一个空分块建到目标端，事件算已处理。只在部分拒读时出现（证书在一个条目复制途中到期、某台 volume 状态落后） | `TestFilerSinkKeepsDenialOfOneChunk`：修复前 `CreateEntry` 返回 nil | 已修 |
+| N4（低） | M5 的服务端兜底只在 `UpdateEntry`。旧版 mount 在打开的句柄上改权限或扩展属性后，flush 走 `CreateEntry`，仍把内联正文存成空 | 临时单测（未入库）：拒读态对已有内联正文 `hello` 发无标志、无正文、大小 5 的 `CreateEntry`，库里正文变空 | **不修**，见下 |
+| N5（低） | L2 的修复只在 flush 前重取。不经句柄按路径改大小（`truncate(2)`）时，meta cache 里残留的隐藏条目带着新大小发给 filer，被 `CONTENT_HIDDEN` 拒绝，续期后仍 `EIO`，直到有人读一次 | `TestTruncateWithoutHandleRefetchesHiddenEntry`：修复前保存的条目是 `content_hidden`、大小 3 | 已修 |
+
+实施：
+
+1. **N1、N2（`filer/filer.go`）。** `MaybeBootstrapFromOnePeer` 每一轮先 `AdoptStoredSignature`，再与对端比较签名；读对端签名得到 gRPC `Unavailable`（对端还没监听）时每 `BootstrapPeerRetryInterval`（1 秒）重问，与隐藏正文的重试共用 `BootstrapRetryLimit`（5 分钟）上限，超限报 "the peer does not answer"，master 拒绝本 filer 时照旧立即停止；等待期间只记一条告警。副作用：非共享存储的全新 filer 在最早的对端不可达时，由立即退出改为最多等 5 分钟再退出。`filer_server.go` 在 `AggregateFromPeers` 之前的那次 `AdoptStoredSignature` 保留。
+2. **N3（`replication/sink/filersink/fetch_write.go`）。** 每个分块保留自己的结果，失败才在锁内记入返回值，授权拒读优先于其他错误；一个分块被拒后，尚未开始的分块不再复制（它们的副本只会留在目标端）。上游"成功分块清掉别的分块的错误"的竞争随之消失：任一分块失败，`CreateEntry`、`UpdateEntry` 都按原有分支处理（授权拒读返回错误，其他错误告警并跳过条目），不再建出缺分块的条目。已在途的分块仍会上传，失败后留在目标端的副本没有清理途径（sink 没有删除分块的接口），持续的部分拒读下每次重试会再留一批，未处理。
+3. **N5（`mount/weedfs_attr.go`、`filehandle_license.go`）。** 无句柄的 `SetAttr` 在大小变为非 0 且条目 `content_hidden` 时先经 `refetchHiddenByPath` 向 filer 查一次：filer 已不隐藏则用查到的条目（同时写入 meta cache）继续，仍隐藏或查不到则照旧发送隐藏条目。只改权限等不改大小的更新不查（filer 按纯元数据更新保留正文）；截断到 0 不查（不需要旧正文）。
+4. **N4 不修。** 把兜底扩到 `CreateEntry` 会误伤合法操作：mount 的 flush 走 `CreateEntry`，同一句柄上 `ftruncate(0)` 再 `ftruncate(N)`（N 等于原内联正文长度）发出的正是"无正文、无分块、大小 N"，应得到 N 个零字节，兜底会把旧正文带回来，且在证书有效时也发生。`UpdateEntry` 没有这个冲突（按路径的截断每次单独保存，先存成大小 0）。旧版 mount 的这条路径仍靠手册"客户端与 filer 同批升级"覆盖。
+
+验证：macOS、`CGO_ENABLED=0`，`go build ./...` 通过；`go test -race` 跑 license、server、mount、filer、command、replication、util/http、shell、s3api 通过；`go vet ./filer/ ./mount/ ./replication/...` 无新增。四个新单测去掉对应修复后分别失败（上表"复现"一列）。
+
+**真实进程实测（2026-11-13，用户要求修复后验证）：** 每项都用修复前（`557f60402`，标 base）与修复后（工作区，标 fix）的同配置二进制各跑一遍，均注入 licensetest 测试信任根，证书由签发工具按当时的时间签发。N1、N2、N5 在虚拟机 10.211.55.3 的 `lic16` 命名空间（linux/arm64 静态二进制，自起一份 redis 作共享存储，真实 FUSE）；N3 在本机回环（darwin/arm64）。脚本存本机 `dist/audit-r17/`（`vm/n1.sh`、`vm/n5.sh`、`mac/n3.sh`、`mac/slowproxy.py`），虚拟机上的目录与日志在 `/root/claude-p5/lic16/n1-*`、`n5-*`。
+
+- N1，不加干预（单 master 无证书启动，3 台共用 redis 的全新 filer 都被拒后导入 3/3/3 证书，各 8 轮）：base 8 轮里 6 轮有 filer 退出，24 台次退出 9 台，退出日志全部是 `read the peer's store signature: ... connect: connection refused`；fix 8 轮 0 台退出，每轮 `filer 3/3`，其中 6 轮共 8 台次记了 "waiting for the peer to serve" 后继续。**实际发生率远高于复核时的估计**（当时按"偶发"定为中）：同时被准入的 filer 相差只有毫秒级，先注册者此时几乎都还没监听。8.23 的双 filer 实测没有撞上。
+- N1，强制（2 台 filer；导入后 12 秒内用命名空间里的 iptables 以 tcp reset 拒绝发往两台 filer gRPC 端口的连接，等同"已注册但尚未监听"）：base 的 f2 在导入后退出，放开端口后也不回来，经 f1 写入的文件经 f2 读不到；fix 的两台都在，f2 记 "waiting for the peer to serve"，放开端口后 10 秒内记 "shares this filer's store ... nothing to copy"，经 f1 写入的 `v1` 经 f2 读到。
+- N2（取自上面不加干预的 16 轮日志）：两台以上 filer 同时写签名在 base 与 fix 各有 6 轮出现（同一时刻启动即可撞上，不是罕见窗口）。base 有 3 轮同库的对端被做了全量遍历（`TraverseBfsMetadata` 2、2、4 次）；fix 8 轮 0 次，签名被覆盖的一方先记 "another filer on this store wrote it at the same time; using the stored one"，再记 "shares this filer's store"。两边都没有 "follow peer"（引导之后的那次采纳在 base 已有）。
+- N3（单 master、volume、源 filer 与 `-filerGroup` 不同的目标 filer，`filer.sync -isActivePassive`；volume 通告 `127.0.0.1:28080`、实际监听 `[::1]`，Python 代理占住通告地址，请求立即转发，标志文件存在时把 200 的分块正文放慢到 8 秒以上发完）：证书到期前 5 秒向源端写入 48 MiB、每块 1 MiB 的文件，`filer.sync` 的 32 个分块读取在到期前发出、到期后才读完，其余 16 个分块在到期后发出。base：代理看到 16 个 403，同步日志 0 条 `license denies reads`，拒读期间目标端已建出只有 32 个分块的条目（大小仍记 48 MiB），续期 30 秒后仍是 32 个分块，md5 与源端不同；fix：拒读期间目标端没有该条目，同步日志 1 条拒读与 1 条重试提示，续期 30 秒后目标端 48 个分块、md5 与源端相同。fix 在 25 秒拒读期内共发出 100 次被拒的读取（每 5 秒重试一轮，每轮在第一个分块被拒前已并发发出的读取）。
+- N5（FUSE，`-saveToFilerLimit=1048576`，内联文件 `hello\n`）：拒读期间挂载并列目录，卸载后重新挂载再列目录（保证两个文件都没有打开过句柄），导入续期证书后对 t1 调 `truncate(2)`（Python `os.truncate`，不打开文件），对 t2 以 `truncate -s 3`（经句柄，8.23 L2 的对照）。base：t1 报 `Input/output error`，filer 上仍是 `hello`；fix：t1 成功，filer 上与经挂载点读到的都是 `hel`。t2 两边都成功。
+
+未做：N4 不修所以没有实测；N3 没有清理的在途分块副本没有计量；Linux CI 的精确命令（含 `tikv` 标签）本轮没有重跑。线上部署（`/data/massdb-oss`、Redis 7100–7105、Cassandra）没有触碰，其进程在测试前后的 pid 与运行时长连续；测试进程已停止，命名空间里的 iptables 规则已删除。提交：`d59176930`（N1、N2）、`bd4df872e`（N3）、`38be48d68`（N5）。
 
 ---
 
