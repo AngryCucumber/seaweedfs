@@ -172,8 +172,8 @@ echo "license.show" | weed shell -master=<master>:9333
 | volume / filer HTTP `GET` 文件内容（含 Range） | 403，`Content-Type: application/json`，body `{"error":"license_denied","reason":"<原因>","expires_at":<秒>,"cluster_id":"<id>"}`，响应头 `X-MassDB-License-Reason: <原因>` |
 | S3 `GetObject` | 403 标准 `AccessDenied` XML，同样带 `X-MassDB-License-Reason` |
 | S3 `CopyObject` | 源读取被拒，返回 `InvalidCopySource`（本版本文案为 `InvalidArgument`），目标不变 |
-| webdav 下载 | 连接中断，不返回内容 |
-| `weed mount` 读文件 | `EIO`，不会返回全零；续期后已打开的文件自动恢复（最长约一个心跳周期加 5 秒） |
+| webdav 下载 | 连接中断，不返回内容；webdav 进程的块缓存里到期前读过的数据仍能读到，所有 webdav 用户共用这份缓存，直到被挤出 |
+| `weed mount` 读文件 | `EIO`，不会返回全零；续期后已打开的文件自动恢复（最长约一个心跳周期加 5 秒）。到期前读过、仍在块读缓存（默认 128 MB）里的数据照常可读，直到被挤出 |
 | 写入、删除、`HEAD`、`?metadata=true`、目录列表、S3 List/Head | 正常 |
 | 小文件内联正文（`-saveToFilerLimit>0`） | 元数据接口与 filer gRPC 中隐藏，`FileSize` 保留，HTTP 带 `X-MassDB-Content-Hidden` |
 | `filer.sync`、`filer.backup`、`filer.meta.backup`、`filer.remote.sync`、`filer.remote.gateway` | 读取数据被拒；遇到隐藏正文或读不到分块的事件停在原位置（`filer.backup` 不再往下处理，`filer.sync` 每 5 秒重试该事件），目标端已有的文件保持原样，续期后从该位置续传（分块文件 2026-11-12 起；此前 local、gcs、azure、b2 目标会被截断或跳过、filer 目标会写入 403 报错，偏移照常前进）。`filer.backup -disableErrorRetry` 会跳过出错的事件，证书无效期间不要用。证书恰好在一个文件的两个分块之间到期时，该文件在目标端暂时不完整，续期后重放时重写 |
