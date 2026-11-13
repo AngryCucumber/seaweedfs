@@ -1,12 +1,14 @@
 package filersink
 
 import (
+	"errors"
 	"fmt"
 	"github.com/schollz/progressbar/v3"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 
@@ -38,25 +40,46 @@ func (fs *FilerSink) replicateChunks(sourceChunks []*filer_pb.FileChunk, path st
 
 	replicatedChunks = make([]*filer_pb.FileChunk, len(sourceChunks))
 
+	// Each chunk keeps its own outcome: a chunk copied later must not clear
+	// the error of another one, or the entry would be created without that
+	// chunk. A read the license denied comes first, since the caller stops
+	// on it and the event is replayed; once one chunk is denied, the chunks
+	// not started yet are not copied, as their copies would only be left
+	// behind on the target (plan 8.24 item N3).
 	var wg sync.WaitGroup
+	var errLock sync.Mutex
+	var denied atomic.Bool
 	for chunkIndex, sourceChunk := range sourceChunks {
 		wg.Add(1)
 		index, source := chunkIndex, sourceChunk
 		fs.executor.Execute(func() {
 			defer wg.Done()
-			util.Retry("replicate chunks", func() error {
+			if denied.Load() {
+				return
+			}
+			chunkErr := util.Retry("replicate chunks", func() error {
 				replicatedChunk, e := fs.replicateOneChunk(source, path)
 				if e != nil {
-					err = e
 					return e
 				}
 				replicatedChunks[index] = replicatedChunk
 				if bar != nil {
 					bar.Add(1)
 				}
-				err = nil
 				return nil
 			})
+			if chunkErr == nil {
+				return
+			}
+			isDenied := errors.Is(chunkErr, util_http.ErrLicenseDenied)
+			if isDenied {
+				denied.Store(true)
+			}
+			errLock.Lock()
+			if err == nil || isDenied && !errors.Is(err, util_http.ErrLicenseDenied) {
+				err = chunkErr
+			}
+			errLock.Unlock()
 		})
 	}
 	wg.Wait()
