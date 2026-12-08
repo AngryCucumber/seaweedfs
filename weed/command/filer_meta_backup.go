@@ -7,8 +7,11 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/spf13/viper"
 	"google.golang.org/grpc"
+	"os"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -85,7 +88,7 @@ func runFilerMetaBackup(cmd *Command, args []string) bool {
 		startTime := time.Now()
 		if err := metaBackup.traverseMetadata(); err != nil {
 			glog.Errorf("traverse meta data: %v", err)
-			return true
+			os.Exit(1)
 		}
 		glog.V(0).Infof("metadata copied up to %v", startTime)
 		if err := metaBackup.setOffset(startTime); err != nil {
@@ -127,19 +130,29 @@ func (metaBackup *FilerMetaBackupOptions) initStore(v *viper.Viper) error {
 }
 
 func (metaBackup *FilerMetaBackupOptions) traverseMetadata() (err error) {
+	var saveErrOnce sync.Once
 	var saveErr error
+	var failed atomic.Bool
 
 	traverseErr := filer_pb.TraverseBfs(metaBackup, util.FullPath(*metaBackup.filerDirectory), func(parentPath util.FullPath, entry *filer_pb.Entry) {
-
+		if failed.Load() {
+			return
+		}
 		println("+", parentPath.Child(entry.Name))
 		if entry.ContentHidden {
 			// The license hides this entry's inline content; a backup
 			// without it would be wrong.
-			saveErr = fmt.Errorf("%s: %w", parentPath.Child(entry.Name), filer_pb.ErrContentHidden)
+			saveErrOnce.Do(func() {
+				saveErr = fmt.Errorf("%s: %w", parentPath.Child(entry.Name), filer_pb.ErrContentHidden)
+				failed.Store(true)
+			})
 			return
 		}
 		if err := metaBackup.store.InsertEntry(context.Background(), filer.FromPbEntry(string(parentPath), entry)); err != nil {
-			saveErr = fmt.Errorf("insert entry error: %v\n", err)
+			saveErrOnce.Do(func() {
+				saveErr = fmt.Errorf("insert entry error: %v", err)
+				failed.Store(true)
+			})
 			return
 		}
 

@@ -203,10 +203,14 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		// this usually happens when the messages are not ordered
 		glog.V(2).Infof("late updates %s", key)
 	} else {
-		// find out what changed
-		deletedChunks, newChunks, err := compareChunks(filer.LookupFn(fs), oldEntry, newEntry)
+		// find out what changed using the source filer (the entries belong to source)
+		lookupFn := fs.filerSource.LookupFileId
+		if lookupFn == nil {
+			lookupFn = filer.LookupFn(fs)
+		}
+		deletedChunks, newChunks, err := compareChunks(lookupFn, oldEntry, newEntry)
 		if err != nil {
-			return true, fmt.Errorf("replicate %s compare chunks error: %v", key, err)
+			return true, fmt.Errorf("replicate %s compare chunks error: %w", key, err)
 		}
 
 		// delete the chunks that are deleted from the source

@@ -3,15 +3,15 @@ package gcssink
 import (
 	"context"
 	"fmt"
-	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
+	"io"
 	"os"
 
 	"cloud.google.com/go/storage"
 	"google.golang.org/api/option"
 
-	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -96,41 +96,9 @@ func (g *GcsSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []in
 		return nil
 	}
 
-	totalSize := filer.FileSize(entry)
-	chunkViews := filer.ViewFromChunks(g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
-
-	// The object is written from the first byte read, not before: a read
-	// the license denies leaves the stored object as it was until the event
-	// is replayed (plan 8.23, review item A).
-	var wc *storage.Writer
-	open := func() {
-		if wc == nil {
-			wc = g.client.Bucket(g.bucket).Object(key).NewWriter(context.Background())
-		}
-	}
-	defer func() {
-		if wc != nil {
-			wc.Close()
-		}
-	}()
-
-	writeFunc := func(data []byte) error {
-		open()
-		_, writeErr := wc.Write(data)
-		return writeErr
-	}
-
-	if len(entry.Content) > 0 {
-		return writeFunc(entry.Content)
-	}
-
-	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc); err != nil {
-		return err
-	}
-
-	open()
-	return nil
-
+	return repl_util.StreamEntryToWriter(entry, g.filerSource, func(ctx context.Context) (io.WriteCloser, error) {
+		return g.client.Bucket(g.bucket).Object(key).NewWriter(ctx), nil
+	})
 }
 
 func (g *GcsSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

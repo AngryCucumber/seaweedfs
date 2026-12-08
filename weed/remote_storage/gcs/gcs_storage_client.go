@@ -133,13 +133,17 @@ func (gcs *gcsRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocatio
 	key := loc.Path[1:]
 
 	metadata := toMetadata(entry.Extended)
-	wc := gcs.client.Bucket(loc.Bucket).Object(key).NewWriter(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wc := gcs.client.Bucket(loc.Bucket).Object(key).NewWriter(ctx)
 	wc.Metadata = metadata
 	if _, err = io.Copy(wc, reader); err != nil {
-		return nil, fmt.Errorf("upload to gcs %s/%s%s: %v", loc.Name, loc.Bucket, loc.Path, err)
+		cancel()
+		_ = wc.Close()
+		return nil, fmt.Errorf("upload to gcs %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, err)
 	}
 	if err = wc.Close(); err != nil {
-		return nil, fmt.Errorf("close gcs %s/%s%s: %v", loc.Name, loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("close gcs %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, err)
 	}
 
 	// read back the remote entry

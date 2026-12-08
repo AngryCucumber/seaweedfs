@@ -372,6 +372,9 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 	switch contentEncoding {
 	case "gzip":
 		reader, err = gzip.NewReader(r.Body)
+		if err != nil {
+			return true, err
+		}
 		defer reader.Close()
 	default:
 		reader = r.Body
@@ -387,7 +390,8 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 	}
 
 	var (
-		m int
+		m       int
+		emitted bool
 	)
 	buf := mem.Allocate(64 * 1024)
 	defer mem.Free(buf)
@@ -395,6 +399,7 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 	for {
 		m, err = data.Read(buf)
 		if m > 0 {
+			emitted = true
 			fn(buf[:m])
 		}
 		if err == io.EOF {
@@ -402,9 +407,11 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 				// The limit ends the read before the gzip reader reaches its
 				// trailer, which it checks only at the end of the stream:
 				// read on, dropping the bytes past size, so that a corrupt
-				// chunk still fails (8.23 item L1).
+				// chunk still fails (8.23 item L1). If corrupt bytes were
+				// already emitted to fn, mark non-retryable so a stream-resume
+				// caller never skips past them on a second replica.
 				if _, err = io.Copy(io.Discard, reader); err != nil {
-					return true, err
+					return !emitted, err
 				}
 			}
 			return false, nil

@@ -1,7 +1,12 @@
 package localsink
 
 import (
-	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
@@ -9,9 +14,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/util"
-	"os"
-	"path/filepath"
-	"strings"
 )
 
 type LocalSink struct {
@@ -74,71 +76,33 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 	}
 	glog.V(4).Infof("Create Entry key: %s", key)
 
-	totalSize := filer.FileSize(entry)
-	chunkViews := filer.ViewFromChunks(localsink.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
-
 	dir := filepath.Dir(key)
-
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		glog.V(4).Infof("Create Directory key: %s", dir)
-		if err = os.MkdirAll(dir, 0755); err != nil {
-			return err
-		}
-	}
-
-	if entry.IsDirectory {
-		return os.Mkdir(key, os.FileMode(entry.Attributes.FileMode))
-	}
-
-	// The file is truncated at the first byte read, not before: a read the
-	// license denies leaves the copy there as it was until the event is
-	// replayed (plan 8.23, review item A).
 	mode := os.FileMode(entry.Attributes.FileMode)
-	var dstFile *os.File
-	open := func() error {
-		if dstFile != nil {
-			return nil
+	return repl_util.StreamEntryToWriter(entry, localsink.filerSource, func(_ context.Context) (io.WriteCloser, error) {
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			glog.V(4).Infof("Create Directory key: %s", dir)
+			if err = os.MkdirAll(dir, 0755); err != nil {
+				return nil, err
+			}
 		}
 		f, err := os.OpenFile(util.ToShortFileName(key), os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		dstFile = f
-		fi, err := dstFile.Stat()
+		fi, err := f.Stat()
 		if err != nil {
-			return err
+			_ = f.Close()
+			return nil, err
 		}
 		if fi.Mode() != mode {
 			glog.V(4).Infof("Modify file mode: %o -> %o", fi.Mode(), mode)
-			if err := dstFile.Chmod(mode); err != nil {
-				return err
+			if err := f.Chmod(mode); err != nil {
+				_ = f.Close()
+				return nil, err
 			}
 		}
-		return nil
-	}
-	defer func() {
-		if dstFile != nil {
-			dstFile.Close()
-		}
-	}()
-
-	writeFunc := func(data []byte) error {
-		if err := open(); err != nil {
-			return err
-		}
-		_, writeErr := dstFile.Write(data)
-		return writeErr
-	}
-
-	if len(entry.Content) > 0 {
-		return writeFunc(entry.Content)
-	}
-
-	if err := repl_util.CopyFromChunkViews(chunkViews, localsink.filerSource, writeFunc); err != nil {
-		return err
-	}
-
-	return open()
+		return f, nil
+	})
 }
 
 func (localsink *LocalSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

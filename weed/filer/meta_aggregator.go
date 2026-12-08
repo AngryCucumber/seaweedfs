@@ -2,6 +2,7 @@ package filer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -209,7 +210,15 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 
 			if err := processEventFn(resp); err != nil {
 				glog.V(0).Infof("SubscribeLocalMetadata process %v: %v", resp, err)
-				return fmt.Errorf("process %v: %v", resp, err)
+				// SubscribeLocalMetadata replays events strictly after SinceNs
+				// (e.TsNs > SinceNs). If a second event sharing the exact same
+				// nanosecond as the previously committed event fails with
+				// ErrContentHidden, step back by 1 ns so resubscribing replays
+				// it instead of permanently skipping it.
+				if errors.Is(err, filer_pb.ErrContentHidden) && resp.TsNs == lastTsNs && lastTsNs > 0 {
+					lastTsNs--
+				}
+				return fmt.Errorf("process %v: %w", resp, err)
 			}
 
 			f.onMetadataChangeEvent(resp)

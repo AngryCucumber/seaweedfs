@@ -23,6 +23,8 @@ type MetadataProcessor struct {
 	concurrencyLimit     int
 	fn                   pb.ProcessMetadataFunc
 	processedTsWatermark atomic.Int64
+	stopCh               chan struct{}
+	stopOnce             sync.Once
 }
 
 func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs int64) *MetadataProcessor {
@@ -30,10 +32,31 @@ func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs
 		fn:               fn,
 		activeJobs:       make(map[int64]*filer_pb.SubscribeMetadataResponse),
 		concurrencyLimit: concurrency,
+		stopCh:           make(chan struct{}),
 	}
 	t.processedTsWatermark.Store(offsetTsNs)
 	t.activeJobsCond = sync.NewCond(&t.activeJobsLock)
 	return t
+}
+
+// Close cancels all pending license-denied retry loops and unblocks AddSyncJob
+// so reconnecting FollowMetadata never leaks worker goroutines.
+func (t *MetadataProcessor) Close() {
+	t.stopOnce.Do(func() {
+		close(t.stopCh)
+		t.activeJobsLock.Lock()
+		t.activeJobsCond.Broadcast()
+		t.activeJobsLock.Unlock()
+	})
+}
+
+func (t *MetadataProcessor) stopped() bool {
+	select {
+	case <-t.stopCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse) {
@@ -44,50 +67,73 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 	t.activeJobsLock.Lock()
 	defer t.activeJobsLock.Unlock()
 
-	for len(t.activeJobs) >= t.concurrencyLimit || t.conflictsWith(resp) {
+	for !t.stopped() && (len(t.activeJobs) >= t.concurrencyLimit || t.conflictsWith(resp)) {
 		t.activeJobsCond.Wait()
+	}
+	if t.stopped() {
+		return
 	}
 	t.activeJobs[resp.TsNs] = resp
 	go func() {
+		completed := false
+		defer func() {
+			t.activeJobsLock.Lock()
+			delete(t.activeJobs, resp.TsNs)
+			if completed {
+				// if is the oldest job, write down the watermark
+				isOldest := true
+				for ts := range t.activeJobs {
+					if resp.TsNs > ts {
+						isOldest = false
+						break
+					}
+				}
+				if isOldest {
+					t.processedTsWatermark.Store(resp.TsNs)
+				}
+			}
+			t.activeJobsCond.Broadcast()
+			t.activeJobsLock.Unlock()
+		}()
 
 		// A job whose data the license denies is retried until reads are
 		// allowed again: as the oldest job it holds the watermark, so the
 		// offset does not pass an event that was not copied (plan 8.23,
-		// review item A). Other errors are logged and skipped as upstream.
+		// review item A). Bail out of util.Retry immediately on ErrLicenseDenied
+		// to avoid 16x retry amplification, and exit cleanly on Close().
 		for attempt := 0; ; attempt++ {
+			var licenseErr error
 			err := util.Retry("metadata processor", func() error {
-				return t.fn(resp)
-			})
-			if errors.Is(err, util_http.ErrLicenseDenied) {
-				if attempt == 0 {
-					glog.Warningf("process %v: %v; retrying every %v until the license allows reads", resp, err, licenseDeniedRetryInterval)
+				if t.stopped() {
+					return nil
 				}
-				time.Sleep(licenseDeniedRetryInterval)
+				callErr := t.fn(resp)
+				if errors.Is(callErr, util_http.ErrLicenseDenied) {
+					licenseErr = callErr
+					return nil
+				}
+				return callErr
+			})
+			if t.stopped() {
+				return
+			}
+			if licenseErr != nil {
+				if attempt == 0 {
+					glog.Warningf("process %v: %v; retrying every %v until the license allows reads", resp, licenseErr, licenseDeniedRetryInterval)
+				}
+				select {
+				case <-t.stopCh:
+					return
+				case <-time.After(licenseDeniedRetryInterval):
+				}
 				continue
 			}
 			if err != nil {
 				glog.Errorf("process %v: %v", resp, err)
 			}
+			completed = true
 			break
 		}
-
-		t.activeJobsLock.Lock()
-		defer t.activeJobsLock.Unlock()
-
-		delete(t.activeJobs, resp.TsNs)
-
-		// if is the oldest job, write down the watermark
-		isOldest := true
-		for t := range t.activeJobs {
-			if resp.TsNs > t {
-				isOldest = false
-				break
-			}
-		}
-		if isOldest {
-			t.processedTsWatermark.Store(resp.TsNs)
-		}
-		t.activeJobsCond.Signal()
 	}()
 }
 

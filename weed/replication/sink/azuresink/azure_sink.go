@@ -109,7 +109,14 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 	}
 
 	totalSize := filer.FileSize(entry)
-	chunkViews := filer.ViewFromChunks(g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
+	var chunkViews *filer.IntervalList[*filer.ChunkView]
+	if len(entry.Content) == 0 {
+		visibles, err := filer.NonOverlappingVisibleIntervals(g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
+		if err != nil {
+			return err
+		}
+		chunkViews = filer.ViewFromVisibleIntervals(visibles, 0, int64(totalSize))
+	}
 
 	// Create a URL that references a to-be-created blob in your
 	// Azure Storage account's container.
@@ -156,6 +163,11 @@ func (g *AzureSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []
 	}
 	if errors.Is(err, errSkipOverwrite) {
 		return nil
+	}
+	if err != nil && created {
+		// Remove partial append blob so a retry does not hit 412 IfUnmodifiedSince
+		// against our own incomplete blob and silently skip replaying the file.
+		_, _ = appendBlobURL.Delete(context.Background(), azblob.DeleteSnapshotsOptionInclude, azblob.BlobAccessConditions{})
 	}
 	return err
 

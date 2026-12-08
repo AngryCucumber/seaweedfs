@@ -45,6 +45,9 @@ func NewIntervalList[T IntervalValue]() *IntervalList[T] {
 }
 
 func (list *IntervalList[T]) Front() (interval *Interval[T]) {
+	if list == nil || list.head == nil {
+		return nil
+	}
 	return list.head.Next
 }
 

@@ -8,8 +8,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -82,18 +84,23 @@ func runFilerCat(cmd *Command, args []string) bool {
 
 	dir, name := util.FullPath(urlPath).DirAndName()
 
-	writer := os.Stdout
-	if *filerCat.output != "" {
-
-		fmt.Printf("saving %s to %s\n", filerSource, *filerCat.output)
-
-		f, err := os.OpenFile(*filerCat.output, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0755)
-		if err != nil {
-			fmt.Printf("open file %s: %v\n", *filerCat.output, err)
-			return false
+	var tmpFile *os.File
+	var tmpPath string
+	openWriter := func() (io.Writer, error) {
+		if *filerCat.output == "" {
+			return os.Stdout, nil
 		}
-		defer f.Close()
-		writer = f
+		if tmpFile != nil {
+			return tmpFile, nil
+		}
+		fmt.Printf("saving %s to %s\n", filerSource, *filerCat.output)
+		f, err := os.CreateTemp(filepath.Dir(*filerCat.output), ".filer-cat-*.tmp")
+		if err != nil {
+			return nil, fmt.Errorf("open temp file for %s: %w", *filerCat.output, err)
+		}
+		tmpFile = f
+		tmpPath = f.Name()
+		return f, nil
 	}
 
 	err = pb.WithFilerClient(false, util.RandomInt32(), filerCat.filerAddress, filerCat.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
@@ -110,6 +117,10 @@ func runFilerCat(cmd *Command, args []string) bool {
 		if respLookupEntry.Entry.ContentHidden {
 			return filer_pb.ErrContentHidden
 		}
+		writer, err := openWriter()
+		if err != nil {
+			return err
+		}
 		if len(respLookupEntry.Entry.Content) > 0 {
 			_, err = writer.Write(respLookupEntry.Entry.Content)
 			return err
@@ -120,6 +131,22 @@ func runFilerCat(cmd *Command, args []string) bool {
 		return filer.StreamContent(&filerCat, writer, respLookupEntry.Entry.GetChunks(), 0, int64(filer.FileSize(respLookupEntry.Entry)))
 
 	})
+	if tmpFile != nil {
+		closeErr := tmpFile.Close()
+		if err == nil {
+			err = closeErr
+		}
+		if err == nil {
+			if chmodErr := os.Chmod(tmpPath, 0644); chmodErr == nil {
+				err = os.Rename(tmpPath, *filerCat.output)
+			} else {
+				err = chmodErr
+			}
+		}
+		if err != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}
 	if err != nil {
 		// Fail loudly, e.g. on license: CONTENT_HIDDEN, instead of
 		// leaving an empty or partial output that looks complete.

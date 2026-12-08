@@ -184,7 +184,7 @@ func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, 
 
 	//in case it fails to upload
 	if err != nil {
-		return nil, fmt.Errorf("upload to %s/%s%s: %v", loc.Name, loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("upload to %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, err)
 	}
 
 	// read back the remote entry

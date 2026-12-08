@@ -63,7 +63,11 @@ func ETagChunks(chunks []*filer_pb.FileChunk) (etag string) {
 
 func CompactFileChunks(lookupFileIdFn wdclient.LookupFileIdFunctionType, chunks []*filer_pb.FileChunk) (compacted, garbage []*filer_pb.FileChunk) {
 
-	visibles, _ := NonOverlappingVisibleIntervals(lookupFileIdFn, chunks, 0, math.MaxInt64)
+	visibles, err := NonOverlappingVisibleIntervals(lookupFileIdFn, chunks, 0, math.MaxInt64)
+	if err != nil {
+		// Never treat chunks as garbage when manifests cannot be resolved.
+		return chunks, nil
+	}
 
 	compacted, garbage = SeparateGarbageChunks(visibles, chunks)
 

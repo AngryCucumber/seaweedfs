@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"os"
 	"sort"
@@ -236,22 +237,79 @@ func (f *Filer) FinishBootstrap() error {
 // checkBootstrapLogCoverage refuses a bootstrap whose cut the peer's
 // persisted metadata log no longer reaches back to: the events from the cut
 // would silently start later and deletions made meanwhile would stay in
-// this store. The log is kept in UTC day directories; a peer without any
-// has nothing to replay.
+// this store. The log is kept in UTC day directories (YYYY-MM-DD/HH-MM); a
+// peer without any has nothing to replay. The lookback tolerance matches
+// LogFlushInterval so a fresh filer starting just after UTC midnight (whose
+// cut = now - LogFlushInterval falls on the previous UTC day) still bootstraps
+// cleanly against a peer whose earliest log is today's UTC day.
 func checkBootstrapLogCoverage(ctx context.Context, client filer_pb.SeaweedFilerClient, since time.Time) error {
-	var earliest string
-	err := filer_pb.SeaweedList(client, SystemLogDir, "", func(entry *filer_pb.Entry, isLast bool) error {
-		if entry.IsDirectory && (earliest == "" || entry.Name < earliest) {
-			earliest = entry.Name
+	listNames := func(dir string, dirsOnly bool) ([]string, error) {
+		stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{
+			Directory: dir,
+			Limit:     0,
+		})
+		if err != nil {
+			return nil, err
 		}
-		return nil
-	}, "", false, 1)
-	if err != nil && !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
+		var names []string
+		for {
+			resp, err := stream.Recv()
+			if err == io.EOF {
+				return names, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if resp.Entry != nil && (!dirsOnly || resp.Entry.IsDirectory) {
+				names = append(names, resp.Entry.Name)
+			}
+		}
+	}
+
+	dayNames, err := listNames(SystemLogDir, true)
+	if err != nil && status.Code(err) != codes.NotFound && !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
 		return fmt.Errorf("list the peer's metadata log %s: %v", SystemLogDir, err)
 	}
-	cutDay := since.UTC().Format("2006-01-02")
-	if earliest != "" && earliest > cutDay {
-		return fmt.Errorf("the peer's metadata log starts on %s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", earliest, since.UTC().Format(time.RFC3339))
+	var earliestDay string
+	var earliestDayTime time.Time
+	for _, name := range dayNames {
+		t, parseErr := time.Parse("2006-01-02", name)
+		if parseErr != nil {
+			continue
+		}
+		if earliestDay == "" || name < earliestDay {
+			earliestDay = name
+			earliestDayTime = t
+		}
+	}
+	if earliestDay == "" {
+		return nil
+	}
+	effectiveCut := since.UTC().Add(LogFlushInterval)
+	if effectiveCut.Before(earliestDayTime) {
+		return fmt.Errorf("the peer's metadata log starts on %s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", earliestDay, since.UTC().Format(time.RFC3339))
+	}
+	// If the cut lands on the earliest day, also inspect intra-day HH-MM log
+	// files when available so pruned same-day logs are caught too.
+	if earliestDay == since.UTC().Format("2006-01-02") || earliestDay == effectiveCut.Format("2006-01-02") {
+		fileNames, err := listNames(SystemLogDir+"/"+earliestDay, false)
+		if err == nil {
+			var earliestFile string
+			var earliestFileTime time.Time
+			for _, name := range fileNames {
+				t, parseErr := time.Parse("2006-01-02/15-04", earliestDay+"/"+name)
+				if parseErr != nil {
+					continue
+				}
+				if earliestFile == "" || name < earliestFile {
+					earliestFile = name
+					earliestFileTime = t
+				}
+			}
+			if earliestFile != "" && effectiveCut.Before(earliestFileTime) {
+				return fmt.Errorf("the peer's metadata log starts at %s/%s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", earliestDay, earliestFile, since.UTC().Format(time.RFC3339))
+			}
+		}
 	}
 	return nil
 }

@@ -2,12 +2,12 @@ package B2Sink
 
 import (
 	"context"
-	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
+	"io"
 	"strings"
 
 	"github.com/kurin/blazer/b2"
-	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -98,47 +98,15 @@ func (g *B2Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int
 		return nil
 	}
 
-	totalSize := filer.FileSize(entry)
-	chunkViews := filer.ViewFromChunks(g.filerSource.LookupFileId, entry.GetChunks(), 0, int64(totalSize))
-
 	bucket, err := g.client.Bucket(context.Background(), g.bucket)
 	if err != nil {
 		return err
 	}
 
-	// The object is written from the first byte read, not before: a read
-	// the license denies leaves the stored object as it was until the event
-	// is replayed (plan 8.23, review item A).
 	targetObject := bucket.Object(key)
-	var writer *b2.Writer
-	open := func() {
-		if writer == nil {
-			writer = targetObject.NewWriter(context.Background())
-		}
-	}
-	defer func() {
-		if writer != nil {
-			writer.Close()
-		}
-	}()
-
-	writeFunc := func(data []byte) error {
-		open()
-		_, writeErr := writer.Write(data)
-		return writeErr
-	}
-
-	if len(entry.Content) > 0 {
-		return writeFunc(entry.Content)
-	}
-
-	if err := repl_util.CopyFromChunkViews(chunkViews, g.filerSource, writeFunc); err != nil {
-		return err
-	}
-
-	open()
-	return nil
-
+	return repl_util.StreamEntryToWriter(entry, g.filerSource, func(ctx context.Context) (io.WriteCloser, error) {
+		return targetObject.NewWriter(ctx), nil
+	})
 }
 
 func (g *B2Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

@@ -32,6 +32,7 @@ func (option *RemoteGatewayOptions) followBucketUpdatesAndUploadToRemote(filerSo
 
 	lastOffsetTs := collectLastSyncOffset(option, option.grpcDialOption, pb.ServerAddress(*option.filerAddress), option.bucketsDir, *option.timeAgo)
 	processor := NewMetadataProcessor(eachEntryFunc, 128, lastOffsetTs.UnixNano())
+	defer processor.Close()
 
 	var lastLogTsNs = time.Now().UnixNano()
 	processEventFnWithOffset := pb.AddOffsetFunc(func(resp *filer_pb.SubscribeMetadataResponse) error {
@@ -307,7 +308,33 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				}
 			}
 
-			// the following is entry rename
+			// the following is entry rename: write newDest before removing
+			// oldDest so an ErrLicenseDenied during read never deletes the
+			// existing remote object.
+			if newOk {
+				if !shouldSendToRemote(message.NewEntry) {
+					glog.V(2).Infof("skipping updating: %+v", resp)
+				} else {
+					client, err := remote_storage.GetRemoteStorage(newRemoteStorage)
+					if err != nil {
+						return err
+					}
+					newDest := toRemoteStorageLocation(newBucket, util.NewFullPath(message.NewParentPath, message.NewEntry.Name), newRemoteStorageMountLocation)
+					if message.NewEntry.IsDirectory {
+						if err := client.WriteDirectory(newDest, message.NewEntry); err != nil {
+							return err
+						}
+					} else {
+						remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewEntry, newDest)
+						if writeErr != nil {
+							return writeErr
+						}
+						if err := updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			if oldOk {
 				client, err := remote_storage.GetRemoteStorage(oldRemoteStorage)
 				if err != nil {
@@ -321,25 +348,6 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 				if err := client.DeleteFile(oldDest); err != nil {
 					return err
 				}
-			}
-			if newOk {
-				if !shouldSendToRemote(message.NewEntry) {
-					glog.V(2).Infof("skipping updating: %+v", resp)
-					return nil
-				}
-				client, err := remote_storage.GetRemoteStorage(newRemoteStorage)
-				if err != nil {
-					return err
-				}
-				newDest := toRemoteStorageLocation(newBucket, util.NewFullPath(message.NewParentPath, message.NewEntry.Name), newRemoteStorageMountLocation)
-				if message.NewEntry.IsDirectory {
-					return client.WriteDirectory(newDest, message.NewEntry)
-				}
-				remoteEntry, writeErr := retriedWriteFile(client, filerSource, message.NewEntry, newDest)
-				if writeErr != nil {
-					return writeErr
-				}
-				return updateLocalEntry(option, message.NewParentPath, message.NewEntry, remoteEntry)
 			}
 		}
 
