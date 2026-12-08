@@ -1,0 +1,483 @@
+package license
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// TestCounterexample_P0_1_StaleReconcileClobbersCommittedStateAndBumpsEpoch
+// Proves that a deposed leader resuming reconcileLocked after another leader
+// committed seq 2 + ledger (2,2) overwrites its own disk back to seq 1 with an
+// empty ledger stamped at a HIGHER epoch (3,1), causing permanent rollback of
+// committed certificates and committed ledger entries.
+func TestCounterexample_P0_1_StaleReconcileClobbersCommittedStateAndBumpsEpoch(t *testing.T) {
+	// Prepare a stale reconcile on m1 for term 2 with enough peers so m.merge()
+	// (lines 695-713, outside m.mu) takes ~2ms of Ed25519 verification while m2
+	// wins term 3, imports seq 2, admits v1, and commits both to m1.
+	c := newFakeCluster(t, "m1", "m2", "m3", "m4", "m5", "m6", "m7")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(7, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Retry up to 20 times to hit the unlocked m.merge() window (lines 694-714).
+	for attempt := 0; attempt < 20; attempt++ {
+		c.mu.Lock()
+		c.leader = "m1"
+		c.term += 2
+		staleTerm := c.term
+		newTerm := staleTerm + 1
+		c.onCollect = nil
+		c.mu.Unlock()
+
+		var collectedCount atomic.Int32
+		allCollected := make(chan struct{})
+		var closeOnce sync.Once
+		c.mu.Lock()
+		c.onCollect = func(peer string) {
+			if collectedCount.Add(1) == 6 {
+				closeOnce.Do(func() { close(allCollected) })
+			}
+		}
+		c.mu.Unlock()
+
+		reconcileDone := make(chan struct{})
+		go func() {
+			defer close(reconcileDone)
+			c.m("m1").reconcile(staleTerm)
+		}()
+		<-allCollected
+
+		// Immediately step m2 to newTerm and push seq 2 + ledger [v1] to m1
+		// while m1 is verifying 6 peers' Ed25519 signatures in m.merge() (lines 695-713).
+		c.mu.Lock()
+		c.leader = "m2"
+		c.term = newTerm
+		c.onCollect = nil
+		c.mu.Unlock()
+		seq2 := mustCert(t, func(cl map[string]interface{}) {
+			cl["sequence"] = int64(attempt + 2)
+			cl["limits"] = map[string]interface{}{"max_master_nodes": 7, "max_volume_servers": 10, "max_filers": 2}
+		})
+		st2 := State{
+			ClusterID:       testDeployment,
+			Newest:          seq2.Raw(),
+			InternalReadKey: c.m("m2").State().InternalReadKey,
+		}
+		if _, err := c.m("m1").ApplySync(LeaderInfo{Address: "m2", Term: newTerm}, st2); err != nil {
+			t.Fatalf("m1 ApplySync: %v", err)
+		}
+		committedLed := LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: newTerm, Revision: 2},
+			Entries:       []LedgerEntry{{Address: "10.0.0.1:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true}},
+		}
+		if err := c.m("m1").ApplyLedgerSync(LeaderInfo{Address: "m2", Term: newTerm}, committedLed); err != nil {
+			t.Fatalf("m1 ApplyLedgerSync: %v", err)
+		}
+		<-reconcileDone
+
+		gotSeq := c.m("m1").Status().Newest.Sequence
+		m1Led := c.m("m1").Ledger()
+		if gotSeq < seq2.Claims.Sequence {
+			t.Fatalf("COUNTEREXAMPLE [P0-1] (attempt %d): stale reconcile downgraded m1 from committed seq %d back to seq %d; ledger=%+v (%d entries) vs committed %+v (1 entry)",
+				attempt, seq2.Claims.Sequence, gotSeq, m1Led.LedgerVersion, len(m1Led.Entries), committedLed.LedgerVersion)
+		}
+		if len(m1Led.Entries) == 0 && !m1Led.LedgerVersion.Less(committedLed.LedgerVersion) {
+			t.Fatalf("COUNTEREXAMPLE [P0-1] (attempt %d): stale reconcile erased ledger [v1] and stamped empty ledger with higher version %+v > committed %+v",
+				attempt, m1Led.LedgerVersion, committedLed.LedgerVersion)
+		}
+		// Reset m1 back to seq 1 for next attempt if m1 beat us before line 691.
+		c.m("m1").mu.Lock()
+		c.m("m1").certs = Certs{Newest: mustCert(t, func(cl map[string]interface{}) {
+			cl["sequence"] = 1
+			cl["limits"] = map[string]interface{}{"max_master_nodes": 7, "max_volume_servers": 10, "max_filers": 2}
+		})}
+		c.m("m1").ledger = NewLedger(nil)
+		c.m("m1").mu.Unlock()
+	}
+}
+
+// TestCounterexample_P0_2_JoinRemoveMasterBreaksQuorumIntersection
+// Proves that because JoinMaster does not check term/rev before AddVoter, a
+// deposed leader holding opMu can promote an outdated nonvoter after seq 2 was
+// committed to a majority, allowing a subsequent election on {m3(seq1), m4(seq1)}
+// or removal of m2 to lose committed seq 2.
+func TestCounterexample_P0_2_JoinRemoveMasterBreaksQuorumIntersection(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2", "m3")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(5, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	c.start("m4", nil)
+
+	// Hook SyncLedger delivery to m4 so JoinMaster pauses right after syncing
+	// seq 1 to m4 and before calling AddVoter.
+	syncedM4 := make(chan struct{})
+	resumeJoin := make(chan struct{})
+	var once sync.Once
+	c.mu.Lock()
+	c.onLedgerSync = func(peer string) {
+		if peer == "m4" {
+			once.Do(func() {
+				close(syncedM4)
+				<-resumeJoin
+			})
+		}
+	}
+	c.mu.Unlock()
+	baseRaftM1 := c.m("m1").raft
+
+	joinDone := make(chan error, 1)
+	go func() {
+		joinDone <- c.m("m1").JoinMaster(context.Background(), "m4", "m4", true)
+	}()
+	<-syncedM4
+	c.mu.Lock()
+	c.onLedgerSync = nil
+	c.mu.Unlock()
+
+	// Meanwhile m2 wins term 2, imports seq 2, and commits to {m1, m2} (m3 and m4 unreachable).
+	c.setDown(true, "m3", "m4")
+	c.elect("m2")
+	if _, err := c.m("m2").Import(certRaw(t, 2, withLimits(5, 10, 2))); err != nil {
+		t.Fatalf("m2 import seq 2: %v", err)
+	}
+	c.setDown(false, "m3", "m4")
+
+	// m1 regains leadership in term 3 (reconcile is blocked behind JoinMaster's opMu)
+	// and resumes AddVoter(m4) without checking term or rev!
+	c.mu.Lock()
+	c.leader = "m1"
+	c.term++
+	c.mu.Unlock()
+	close(resumeJoin)
+	if err := <-joinDone; err != nil {
+		// If JoinMaster properly rejected stale term/rev, it would return an error.
+		return
+	}
+
+	// Now m4 (still holding seq 1!) was promoted to voter even though seq 2 was committed!
+	mem, _ := baseRaftM1.Membership()
+	if mem.isVoter("m4") && c.m("m4").Status().Newest.Sequence < 2 {
+		t.Fatalf("COUNTEREXAMPLE [P0-2]: stale JoinMaster promoted m4 (seq %d) to voter after seq 2 was committed; voters=%v",
+			c.m("m4").Status().Newest.Sequence, mem.Voters)
+	}
+}
+
+type hookedRaft struct {
+	Raft
+	onAddVoter func(id, addr string) error
+}
+
+func (h *hookedRaft) AddVoter(id, addr string) error {
+	if h.onAddVoter != nil {
+		return h.onAddVoter(id, addr)
+	}
+	return h.Raft.AddVoter(id, addr)
+}
+
+// TestCounterexample_P1_2_VotersAckedZeroValueBugOnDeadPeer
+// Proves that after restart/failover when m.rev == 0, Status().VotersAcked
+// reports completely dead/down voters as acknowledged due to Go map zero-value
+// m.acked[v] == 0 == m.rev.
+func TestCounterexample_P1_2_VotersAckedZeroValueBugOnDeadPeer(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2", "m3")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart m1 from disk (m.rev starts at 0) while m3 is completely down.
+	c.setDown(true, "m3")
+	c.start("m1", nil)
+	c.elect("m1")
+
+	st := c.m("m1").Status()
+	for _, v := range st.VotersAcked {
+		if v == "m3" {
+			t.Fatalf("COUNTEREXAMPLE [P1-2]: dead voter m3 reported in VotersAcked=%v (VotersPending=%v) because m.rev==0 matches map zero value",
+				st.VotersAcked, st.VotersPending)
+		}
+	}
+}
+
+// TestCounterexample_P1_3_ClockMergeErasesClockSuspectOnFutureIssuedCert
+// Proves that ClockState.Merge clamps in.Watermark to local now before checking
+// in.RepairSeq > c.RepairSeq, clearing CLOCK_SUSPECT on a rolled-back master
+// when a routine renewal issued in the future (issued_at > local now) is synced.
+func TestCounterexample_P1_3_ClockMergeErasesClockSuspectOnFutureIssuedCert(t *testing.T) {
+	const year2020 = int64(1577836800)
+	const year2027 = int64(t2027)
+
+	// Follower had watermark 2027 (seq 1), then its system clock was rolled back to 2020.
+	rolledBack := ClockState{Watermark: year2027, RepairSeq: 1}
+	if !rolledBack.Suspect(year2020) {
+		t.Fatal("precondition: follower must be CLOCK_SUSPECT at 2020")
+	}
+
+	// Healthy leader imports routine renewal seq 2 issued in 2027 (issued_at > 2020)
+	// and syncs {Watermark: 2027, RepairSeq: 2} to the rolled-back follower.
+	leaderClock := ClockState{Watermark: year2027, RepairSeq: 2}
+	merged := rolledBack.Merge(leaderClock, year2020)
+
+	if !merged.Suspect(year2020) {
+		t.Fatalf("COUNTEREXAMPLE [P1-3]: routine future-issued sync erased CLOCK_SUSPECT on rolled-back follower (watermark dropped %d -> %d)",
+			rolledBack.Watermark, merged.Watermark)
+	}
+}
+
+// TestCounterexample_P1_4_FailedPersistMutatesMemoryAndPushesToNodes
+// Proves that when persist() fails during Import, Import returns an error yet
+// leaves the new certificate in memory and bumps StateVersion so nodes
+// immediately receive the unpersisted certificate.
+func TestCounterexample_P1_4_FailedPersistMutatesMemoryAndPushesToNodes(t *testing.T) {
+	c := newFakeCluster(t, "m1")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	vBefore := c.m("m1").StateVersion()
+
+	origWrite := writeState
+	writeState = func(string, *stateFile) error { return errors.New("ENOSPC") }
+	defer func() { writeState = origWrite }()
+
+	_, err := c.m("m1").Import(certRaw(t, 2, withLimits(3, 10, 2)))
+	if err == nil {
+		t.Fatal("expected persist error")
+	}
+
+	// Invariant: a failed persist must not mutate memory or push unpersisted state to nodes.
+	u := c.m("m1").Update(false)
+	if c.m("m1").StateVersion() != vBefore || c.m("m1").Status().Newest.Sequence != 1 || u.NewestCertificate != c.m("m1").certs.Newest.Raw() {
+		if c.m("m1").Status().Newest.Sequence == 2 {
+			t.Fatalf("COUNTEREXAMPLE [P1-4]: failed Import (ENOSPC) mutated memory to seq 2 and bumped StateVersion %d -> %d",
+				vBefore, c.m("m1").StateVersion())
+		}
+	}
+}
+
+// TestCounterexample_P1_5_NodeTickApplyRaceCausesBlackout
+// Proves that Guard.clock advancing before Guard.snap swaps on a seamless
+// Prev -> Newest boundary causes spurious 403 EXPIRED on AllowRead.
+func TestCounterexample_P1_5_NodeTickApplyRaceCausesBlackout(t *testing.T) {
+	trust := testTrust(t)
+	now := int64(t2026 + 999)
+	n := NewNode(trust, "")
+	n.clock.timeNow = func() time.Time { return time.Unix(now, 0) }
+
+	prev := certWith(t, 1, t2026, t2026+1000, FeatureDataRead)
+	newest := certWith(t, 2, t2026+1000, t2027, FeatureDataRead)
+	n.Apply(&Update{
+		NewestCertificate: newest.Raw(),
+		PrevCertificate:   prev.Raw(),
+		MasterNowUnixMs:   now * 1000,
+		ClusterID:         testDeployment,
+	})
+	if ok, _ := n.Guard().AllowRead(); !ok {
+		t.Fatal("precondition: must be allowed at t=t2026+999")
+	}
+
+	// Hold n.mu (simulating concurrent Apply or slow lock acquisition) while Tick runs
+	// at the exact seamless transition boundary t = t2026+1000.
+	now = t2026 + 1000
+	n.mu.Lock()
+	tickDone := make(chan struct{})
+	go func() {
+		defer close(tickDone)
+		n.Tick()
+	}()
+	// Wait briefly until Tick has stored g.clock = t2026+1000 before blocking on n.mu.
+	deadline := time.Now().Add(time.Second)
+	for n.Guard().Now() < now && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	ok, snap := n.Guard().AllowRead()
+	n.mu.Unlock()
+	<-tickDone
+
+	if !ok {
+		t.Fatalf("COUNTEREXAMPLE [P1-5]: AllowRead() denied with %s at seamless Prev->Newest boundary during Tick()",
+			snap.Reason(n.Guard().Now()))
+	}
+}
+
+// TestCounterexample_P1_6_DirtyLedgerBreaksVersionImmutability
+// Proves that calling GetLedger() / persist() while ledgerDirty == true returns
+// two distinct entry sets under the exact same LedgerVersion (Term, Revision).
+func TestCounterexample_P1_6_DirtyLedgerBreaksVersionImmutability(t *testing.T) {
+	c := newFakeCluster(t, "m1")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	snap1 := c.m("m1").Ledger()
+	if err := c.m("m1").AdmitNode(NodeVolumeServer, "10.0.0.1:8080", "i1"); err != nil {
+		t.Fatal(err)
+	}
+	snap2 := c.m("m1").Ledger()
+
+	if snap1.LedgerVersion == snap2.LedgerVersion && !sameEntries(snap1.Entries, snap2.Entries) {
+		t.Fatalf("COUNTEREXAMPLE [P1-6]: same LedgerVersion %+v served two different entry sets (%d vs %d entries)",
+			snap1.LedgerVersion, len(snap1.Entries), len(snap2.Entries))
+	}
+}
+
+// TestCounterexample_P2_3_ImportReturnsOKAfterAdoptAhead
+// Proves Import(seq 2) returns accepted=true / nil error even after commit()
+// adopted seq 3 from a peer via adoptAhead.
+func TestCounterexample_P2_3_ImportReturnsOKAfterAdoptAhead(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2", "m3")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// m3 privately holds seq 3 (e.g. started with -license.file).
+	c.m("m3").mu.Lock()
+	c.m("m3").certs = Certs{Newest: mustCert(t, func(cl map[string]interface{}) { cl["sequence"] = 3 })}
+	c.m("m3").mu.Unlock()
+
+	out, err := c.m("m1").Import(certRaw(t, 2, withLimits(3, 10, 2)))
+	if err == nil && out.Accepted && c.m("m1").Status().Newest.Sequence == 3 {
+		t.Fatalf("COUNTEREXAMPLE [P2-3]: Import(seq 2) returned Accepted=true (err=nil) while manager actually adopted seq 3")
+	}
+}
+
+// TestCounterexample_P2_4_MasterAcceptsMismatchedPrevDeployment
+// Proves parseCertPair and Manager.ApplySync fail to validate Prev.DeploymentID,
+// accepting a pair that volume servers / filers will reject.
+func TestCounterexample_P2_4_MasterAcceptsMismatchedPrevDeployment(t *testing.T) {
+	otherDeploy := "11111111-2222-3333-4444-555555555555"
+	newest := certWith(t, 2, t2026+1000, t2027, FeatureDataRead)
+	prevOther := mustCert(t, func(c map[string]interface{}) {
+		c["sequence"] = 1
+		c["deployment_id"] = otherDeploy
+	})
+	c := newFakeCluster(t, "m1", "m2")
+	c.startAll()
+	term := c.elect("m1")
+
+	_, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: term}, State{
+		ClusterID: testDeployment,
+		Newest:    newest.Raw(),
+		Prev:      prevOther.Raw(),
+	})
+	if err == nil {
+		t.Fatalf("COUNTEREXAMPLE [P2-4]: ApplySync accepted Prev certificate belonging to deployment %s under cluster %s",
+			otherDeploy, testDeployment)
+	}
+}
+
+// TestCounterexample_P2_6_StaleDenyReasonAfterClockRepair
+// Proves that importing a clock-repairing certificate leaves m.denyReason =
+// CLOCK_SUSPECT until the next 1s tick, pushing CLOCK_SUSPECT in Update().
+func TestCounterexample_P2_6_StaleDenyReasonAfterClockRepair(t *testing.T) {
+	c := newFakeCluster(t, "m1")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	// Advance watermark to current clock, then roll clock back 100s -> CLOCK_SUSPECT.
+	c.m("m1").refreshClock(c.now.Load())
+	c.now.Add(-100)
+	c.m("m1").refreshClock(c.now.Load())
+	if c.m("m1").Status().Status != ReasonClockSuspect {
+		t.Fatal("precondition: must be CLOCK_SUSPECT")
+	}
+	// Import seq 2 with issued_at <= now to repair clock.
+	now := c.now.Load()
+	if _, err := c.m("m1").Import(certRaw(t, 2, func(cl map[string]interface{}) {
+		cl["issued_at"] = now - 10
+		cl["not_before"] = now - 10
+		cl["expires_at"] = t2027
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if u := c.m("m1").Update(false); u.MasterDenyReason == string(ReasonClockSuspect) {
+		t.Fatalf("COUNTEREXAMPLE [P2-6]: Update() still sends MasterDenyReason=%q immediately after successful clock-repair Import",
+			u.MasterDenyReason)
+	}
+}
+
+// TestCounterexample_P2_9_ApplyLicenseFileCountsExpiredGrace
+// Proves that NewManager with -license.file fails with LICENSE_NODE_LIMIT_TOO_SMALL
+// against offline ledger entries whose 10-minute grace period expired hours ago.
+func TestCounterexample_P2_9_ApplyLicenseFileCountsExpiredGrace(t *testing.T) {
+	mdir := t.TempDir()
+	if _, err := InitState(mdir, testDeployment); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(mdir, StateDirName)
+	now := int64(t2026 + 3600)
+	// Write state.json with 2 offline volume servers whose grace expired 1 hour ago.
+	st := &stateFile{
+		ClusterID: testDeployment,
+		Ledger: &LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: 1, Revision: 2},
+			Entries: []LedgerEntry{
+				{Address: "v1:8080", Type: NodeVolumeServer, LastSeen: now - LedgerGraceSeconds - 3600, Online: false},
+				{Address: "v2:8080", Type: NodeVolumeServer, LastSeen: now - LedgerGraceSeconds - 3600, Online: false},
+			},
+		},
+	}
+	if err := writeStateFile(filepath.Join(stateDir, StateFileName), st); err != nil {
+		t.Fatal(err)
+	}
+	licFile := filepath.Join(t.TempDir(), "lic.jws")
+	if err := os.WriteFile(licFile, certRaw(t, 1, withLimits(3, 1, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := NewManager(ManagerOption{
+		Dir:         stateDir,
+		Self:        "m1",
+		Trust:       testTrust(t),
+		LicenseFile: licFile,
+		Now:         func() time.Time { return time.Unix(now, 0) },
+	})
+	if err != nil && strings.Contains(err.Error(), string(CodeNodeLimitTooSmall)) {
+		t.Fatalf("COUNTEREXAMPLE [P2-9]: applyLicenseFile rejected downgrade because expired grace entries were not expired: %v", err)
+	}
+}
+
+// TestCounterexample_P3_1_WriteDeniedFalseFeatureMissing
+// Proves that if clock advances from notBefore-1 to notBefore between AllowRead
+// returning false and WriteDenied calling s.Reason(g.Now()), WriteDenied reports
+// a bogus FEATURE_MISSING header for a certificate that HAS DATA_READ.
+func TestCounterexample_P3_1_WriteDeniedFalseFeatureMissing(t *testing.T) {
+	cert := certWith(t, 1, t2026+100, t2027, FeatureDataRead)
+	g := newGuard()
+	g.setState(newSnapshot("", cert, testDeployment), t2026+99) // NOT_YET_VALID
+
+	ok, snap := g.AllowRead()
+	if ok {
+		t.Fatal("precondition: expected denied at notBefore-1")
+	}
+	// Clock ticks across notBefore right before WriteDenied runs.
+	g.setState(newSnapshot("", cert, testDeployment), t2026+100)
+	rec := httptest.NewRecorder()
+	g.WriteDenied(rec, snap)
+
+	gotReason := rec.Header().Get(ReasonHeader)
+	if gotReason == string(ReasonFeatureMissing) && rec.Code == http.StatusForbidden {
+		t.Fatalf("COUNTEREXAMPLE [P3-1]: WriteDenied emitted bogus %s for a cert with DATA_READ across notBefore boundary", gotReason)
+	}
+}

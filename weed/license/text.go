@@ -1,5 +1,7 @@
 package license
 
+import "unicode/utf8"
+
 // Protocol v1 fixed code point tables, copied from the vendor issuer
 // (FORBIDDEN_TEXT_RANGES, WHITESPACE_RANGES) so both sides agree without
 // depending on a Unicode database version.
@@ -22,28 +24,44 @@ var whitespaceRanges = [][2]rune{
 
 func inRanges(r rune, ranges [][2]rune) bool {
 	for _, rg := range ranges {
-		if r >= rg[0] && r <= rg[1] {
+		if r < rg[0] {
+			return false
+		}
+		if r <= rg[1] {
 			return true
 		}
 	}
 	return false
 }
 
-// validText applies the protocol v1 text rule: non-empty, at most limit
-// UTF-16 code units, no forbidden code point or noncharacter, and no fixed
-// whitespace unless allowSpaces, which still forbids it at either end.
+// validText applies the protocol v1 text rule without allocating a []rune
+// slice: non-empty, at most limit UTF-16 code units, no forbidden code point
+// or noncharacter, and no fixed whitespace unless allowSpaces, which still
+// forbids whitespace at either end.
 func validText(s string, limit int, allowSpaces bool) bool {
-	if s == "" || utf16Len(s) > limit {
+	if s == "" {
 		return false
 	}
-	runes := []rune(s)
-	for i, r := range runes {
-		if inRanges(r, forbiddenTextRanges) || r&0xFFFF == 0xFFFE || r&0xFFFF == 0xFFFF {
+	units := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+		if units > limit {
 			return false
 		}
-		if inRanges(r, whitespaceRanges) && (!allowSpaces || i == 0 || i == len(runes)-1) {
+		if r < 0x20 || (r >= 0x7F && (inRanges(r, forbiddenTextRanges) || r&0xFFFF == 0xFFFE || r&0xFFFF == 0xFFFF)) {
 			return false
 		}
+		if (r == ' ' || r == '\t' || r == '\n' || r == '\r' || r >= 0x85) && inRanges(r, whitespaceRanges) {
+			if !allowSpaces || i == 0 || i+size == len(s) {
+				return false
+			}
+		}
+		i += size
 	}
 	return true
 }

@@ -1,6 +1,7 @@
 package license
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,9 @@ type Node struct {
 	guard     *Guard
 	clock     nodeClock
 
+	cacheMu   sync.Mutex
+	lastCache []byte
+
 	mu         sync.Mutex
 	certs      Certs
 	clusterID  string
@@ -67,7 +71,6 @@ func NewNode(trust *TrustStore, cachePath string) *Node {
 		}
 	}
 	now := n.clock.tick()
-	n.guard.clock.Store(now)
 	n.publishLocked(now)
 	return n
 }
@@ -89,15 +92,17 @@ func (n *Node) Run(stop <-chan struct{}) {
 	}
 }
 
-// Tick advances the clock and switches the snapshot when the certificate
-// in effect changes, e.g. when a pending certificate starts.
+// Tick advances the clock and switches the snapshot atomically when the
+// certificate in effect changes (e.g. when a pending certificate starts).
 func (n *Node) Tick() {
-	now := n.clock.tick()
-	n.guard.clock.Store(now)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.certs.Effective(now) != n.guard.snap.Load().cert {
+	now := n.clock.tick()
+	cur := n.guard.snapshot()
+	if n.certs.Effective(now) != cur.cert {
 		n.publishLocked(now)
+	} else {
+		n.guard.setState(cur, now)
 	}
 }
 
@@ -105,14 +110,13 @@ func (n *Node) Tick() {
 // apply on every update; certificates replace the local ones only by the
 // Certs.Compare rules, and only after verification.
 func (n *Node) Apply(u *Update) {
+	n.mu.Lock()
 	if u.MasterNowUnixMs > 0 {
 		n.clock.anchor(u.MasterNowUnixMs)
 	}
 	now := n.clock.tick()
-	n.guard.clock.Store(now)
 	n.guard.setKey(u.InternalReadKey)
 
-	n.mu.Lock()
 	changed := !n.received
 	n.received = true
 	n.rejected = false
@@ -125,31 +129,49 @@ func (n *Node) Apply(u *Update) {
 		n.clusterID = u.ClusterID
 		changed = true
 	}
-	if incoming, err := n.parseCerts(u.NewestCertificate, u.PrevCertificate); err != nil {
-		glog.Warningf("license: ignore certificates from master: %v", err)
-	} else if replace, err := n.certs.Compare(incoming); err != nil {
-		glog.Warningf("license: keep local certificates: %v", err)
-	} else if replace {
-		n.certs = incoming
-		changed = true
+	// Fast path: skip Ed25519 verification when incoming raw strings match local certs.
+	if u.NewestCertificate != rawOf(n.certs.Newest) || u.PrevCertificate != rawOf(n.certs.Prev) {
+		if incoming, err := n.parseCerts(u.NewestCertificate, u.PrevCertificate); err != nil {
+			glog.Warningf("license: ignore certificates from master: %v", err)
+		} else if replace, err := n.certs.Compare(incoming); err != nil {
+			glog.Warningf("license: keep local certificates: %v", err)
+		} else if replace {
+			n.certs = incoming
+			changed = true
+		}
 	}
 	n.publishLocked(now)
-	cache := n.cacheLocked()
+	var cache []byte
+	if changed && n.cachePath != "" {
+		cache = n.cacheLocked()
+	}
 	n.mu.Unlock()
 
-	if changed && n.cachePath != "" {
-		if err := writeFileAtomic(n.cachePath, cache); err != nil {
-			glog.Warningf("license: write cache %s: %v", n.cachePath, err)
-		}
+	if cache != nil {
+		n.persistCache(cache)
 	}
 }
 
+func (n *Node) persistCache(cache []byte) {
+	n.cacheMu.Lock()
+	defer n.cacheMu.Unlock()
+	if bytes.Equal(cache, n.lastCache) {
+		return
+	}
+	if err := writeFileAtomic(n.cachePath, cache); err != nil {
+		glog.Warningf("license: write cache %s: %v", n.cachePath, err)
+		return
+	}
+	n.lastCache = cache
+}
+
 // Reject marks this node as refused by the master's node quota. Reads are
-// denied with NODE_REJECTED until the next Apply. It reports whether the
-// node was not rejected before, so callers log once per rejection.
+// denied with NODE_REJECTED and the internal read key is cleared until the
+// next Apply. It reports whether the node was not rejected before.
 func (n *Node) Reject() bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	n.guard.setKey(nil)
 	if n.rejected {
 		return false
 	}
@@ -163,7 +185,11 @@ func (n *Node) Reject() bool {
 func (n *Node) LogDenied(path string, reason Reason) {
 	now := n.guard.Now()
 	last := n.lastDenyLog.Load()
-	if now-last < denyLogInterval || !n.lastDenyLog.CompareAndSwap(last, now) {
+	if last != 0 && now >= last && now-last < denyLogInterval {
+		n.deniedSinceLog.Add(1)
+		return
+	}
+	if !n.lastDenyLog.CompareAndSwap(last, now) {
 		n.deniedSinceLog.Add(1)
 		return
 	}
@@ -172,8 +198,8 @@ func (n *Node) LogDenied(path string, reason Reason) {
 
 // InternalKey returns a copy of internal_read_key, or nil.
 func (n *Node) InternalKey() []byte {
-	if k := n.guard.key.Load(); k != nil {
-		return append([]byte(nil), k[:]...)
+	if kb := n.guard.key.Load(); kb != nil {
+		return append([]byte(nil), kb.raw[:]...)
 	}
 	return nil
 }
@@ -191,7 +217,8 @@ func (n *Node) parseCerts(newest, prev string) (Certs, error) {
 	return c, nil
 }
 
-// publishLocked rebuilds the snapshot. Deny precedence follows contract 2.1.
+// publishLocked rebuilds the snapshot and publishes (snap, now) atomically.
+// Deny precedence follows contract 2.1.
 func (n *Node) publishLocked(now int64) {
 	eff := n.certs.Effective(now)
 	var reason Reason
@@ -207,7 +234,7 @@ func (n *Node) publishLocked(now int64) {
 	case eff == nil:
 		reason = ReasonNotYetValid
 	}
-	n.guard.snap.Store(newSnapshot(reason, eff, n.clusterID))
+	n.guard.setState(newSnapshot(reason, eff, n.clusterID), now)
 }
 
 type nodeCache struct {
@@ -217,13 +244,7 @@ type nodeCache struct {
 }
 
 func (n *Node) cacheLocked() []byte {
-	c := nodeCache{ClusterID: n.clusterID}
-	if n.certs.Newest != nil {
-		c.Newest = n.certs.Newest.Raw()
-	}
-	if n.certs.Prev != nil {
-		c.Prev = n.certs.Prev.Raw()
-	}
+	c := nodeCache{ClusterID: n.clusterID, Newest: rawOf(n.certs.Newest), Prev: rawOf(n.certs.Prev)}
 	data, _ := json.Marshal(c)
 	return data
 }
@@ -244,13 +265,20 @@ func (n *Node) loadCache() error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
+	if c.ClusterID != "" && !canonicalUUID.MatchString(c.ClusterID) {
+		return fmt.Errorf("cache cluster_id %q is invalid", c.ClusterID)
+	}
 	n.clusterID = c.ClusterID
 	certs, err := n.parseCerts(c.Newest, c.Prev)
 	if err != nil {
 		n.clusterID = ""
 		return err
 	}
+	if n.clusterID == "" && certs.Newest != nil {
+		n.clusterID = certs.Newest.Claims.DeploymentID
+	}
 	n.certs = certs
+	n.lastCache = n.cacheLocked()
 	return nil
 }
 
@@ -264,7 +292,13 @@ func writeFileAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if _, err = tmp.Write(data); err == nil {
 		err = tmp.Sync()
 	}
@@ -272,14 +306,15 @@ func writeFileAtomic(path string, data []byte) error {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Chmod(tmp.Name(), 0600)
+		err = os.Chmod(tmpName, 0600)
 	}
 	if err != nil {
 		return err
 	}
-	if err = os.Rename(tmp.Name(), path); err != nil {
+	if err = os.Rename(tmpName, path); err != nil {
 		return err
 	}
+	renamed = true
 	if err = syncDir(dir); err != nil {
 		return fmt.Errorf("sync directory %s: %w", dir, err)
 	}
@@ -314,17 +349,14 @@ const maxAnchorLag = 5 * time.Minute
 
 // nodeClock follows the master's clock: master_now_unix_ms plus monotonic
 // time elapsed since it arrived, in whole seconds, but never earlier than
-// the local wall clock minus maxAnchorLag. Before the first anchor it uses
-// the local wall clock. Milliseconds keep expiry detection within the tick
-// interval plus network delay.
+// the local wall clock minus maxAnchorLag.
 type nodeClock struct {
 	mu       sync.Mutex
 	timeNow  func() time.Time
 	anchored bool
 	anchorMs int64
 	anchorAt time.Time
-	// lagging is set while the local floor overrides the master time.
-	lagging bool
+	lagging  bool
 }
 
 func (c *nodeClock) anchor(masterNowUnixMs int64) {

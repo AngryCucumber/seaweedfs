@@ -19,16 +19,14 @@ var errJSON = errors.New("invalid protocol v1 JSON")
 
 // parseStrictJSON parses a protocol v1 JSON object. Objects become
 // map[string]interface{}, arrays []interface{}, numbers int64. It rejects
-// what the vendor issuer rejects: invalid UTF-8, duplicate keys, fractions,
-// exponents, non-finite numbers, overlong numbers, keys or strings, lone
-// surrogates and nesting deeper than 8 (scalars count as a level).
-// encoding/json is not used because it silently replaces invalid UTF-8 and
-// lone surrogates and accepts duplicate keys.
+// invalid UTF-8, duplicate keys, fractions, exponents, non-finite numbers,
+// overlong numbers, keys or strings, lone surrogates and nesting deeper
+// than 8 (scalars count as a level).
 func parseStrictJSON(data []byte) (map[string]interface{}, error) {
 	if !utf8.Valid(data) {
 		return nil, errJSON
 	}
-	p := &jsonParser{data: data}
+	p := jsonParser{data: data}
 	p.skipSpace()
 	if p.peek() != '{' {
 		return nil, errJSON
@@ -45,8 +43,9 @@ func parseStrictJSON(data []byte) (map[string]interface{}, error) {
 }
 
 type jsonParser struct {
-	data []byte
-	pos  int
+	data    []byte
+	pos     int
+	scratch []byte
 }
 
 func (p *jsonParser) peek() byte {
@@ -78,12 +77,9 @@ func (p *jsonParser) value(depth int) (interface{}, error) {
 	case c == '[':
 		return p.array(depth)
 	case c == '"':
-		s, err := p.str()
+		s, err := p.str(maxJSONStringUnits)
 		if err != nil {
 			return nil, err
-		}
-		if utf16Len(s) > maxJSONStringUnits {
-			return nil, errJSON
 		}
 		return s, nil
 	case c == '-' || (c >= '0' && c <= '9'):
@@ -109,7 +105,7 @@ func (p *jsonParser) literal(word string) error {
 
 func (p *jsonParser) object(depth int) (interface{}, error) {
 	p.pos++ // '{'
-	obj := make(map[string]interface{})
+	obj := make(map[string]interface{}, 8)
 	p.skipSpace()
 	if p.peek() == '}' {
 		p.pos++
@@ -120,12 +116,9 @@ func (p *jsonParser) object(depth int) (interface{}, error) {
 		if p.peek() != '"' {
 			return nil, errJSON
 		}
-		key, err := p.str()
+		key, err := p.str(maxJSONKeyUnits)
 		if err != nil {
 			return nil, err
-		}
-		if utf16Len(key) > maxJSONKeyUnits {
-			return nil, errJSON
 		}
 		if _, dup := obj[key]; dup {
 			return nil, errJSON
@@ -200,22 +193,81 @@ func (p *jsonParser) number() (interface{}, error) {
 	if c := p.peek(); c == '.' || c == 'e' || c == 'E' || (c >= '0' && c <= '9') {
 		return nil, errJSON
 	}
-	text := string(p.data[start:p.pos])
-	if len(text) > maxJSONNumberChars {
+	if p.pos-start > maxJSONNumberChars {
 		return nil, errJSON
 	}
-	n, err := strconv.ParseInt(text, 10, 64)
+	n, err := parseInt64Bytes(p.data[start:p.pos])
 	if err != nil {
 		return nil, errJSON
 	}
 	return n, nil
 }
 
-// str parses a string token. Valid surrogate pairs combine; a lone
-// surrogate, raw control character or bad escape is rejected.
-func (p *jsonParser) str() (string, error) {
+// parseInt64Bytes parses a validated integer byte slice without allocating a string.
+func parseInt64Bytes(b []byte) (int64, error) {
+	neg := b[0] == '-'
+	if neg {
+		b = b[1:]
+	}
+	var u uint64
+	for _, c := range b {
+		if u > (1<<63)/10 {
+			return strconv.ParseInt(string(b), 10, 64)
+		}
+		u = u*10 + uint64(c-'0')
+	}
+	if neg {
+		if u > 1<<63 {
+			return 0, errJSON
+		}
+		return -int64(u), nil
+	}
+	if u >= 1<<63 {
+		return 0, errJSON
+	}
+	return int64(u), nil
+}
+
+// str parses a JSON string token and enforces the UTF-16 code unit limit.
+// Fast-paths unescaped strings directly from p.data with zero scratch allocation.
+func (p *jsonParser) str(maxUnits int) (string, error) {
 	p.pos++ // opening quote
-	var out []rune
+	start := p.pos
+	units := 0
+	for p.pos < len(p.data) {
+		c := p.data[p.pos]
+		if c == '"' {
+			s := string(p.data[start:p.pos])
+			p.pos++
+			return s, nil
+		}
+		if c < 0x20 {
+			return "", errJSON
+		}
+		if c == '\\' {
+			break
+		}
+		if c < 0x80 {
+			units++
+			p.pos++
+		} else {
+			r, size := utf8.DecodeRune(p.data[p.pos:])
+			if r > 0xFFFF {
+				units += 2
+			} else {
+				units++
+			}
+			p.pos += size
+		}
+		if units > maxUnits {
+			return "", errJSON
+		}
+	}
+	if p.pos >= len(p.data) {
+		return "", errJSON
+	}
+	// Escaped path: reuse p.scratch as UTF-8 byte buffer.
+	p.scratch = append(p.scratch[:0], p.data[start:p.pos]...)
 	for {
 		if p.pos >= len(p.data) {
 			return "", errJSON
@@ -224,7 +276,7 @@ func (p *jsonParser) str() (string, error) {
 		switch {
 		case c == '"':
 			p.pos++
-			return string(out), nil
+			return string(p.scratch), nil
 		case c < 0x20:
 			return "", errJSON
 		case c == '\\':
@@ -232,10 +284,33 @@ func (p *jsonParser) str() (string, error) {
 			if err != nil {
 				return "", err
 			}
-			out = append(out, r)
+			if r > 0xFFFF {
+				units += 2
+			} else {
+				units++
+			}
+			if units > maxUnits {
+				return "", errJSON
+			}
+			p.scratch = utf8.AppendRune(p.scratch, r)
+		case c < 0x80:
+			units++
+			if units > maxUnits {
+				return "", errJSON
+			}
+			p.scratch = append(p.scratch, c)
+			p.pos++
 		default:
 			r, size := utf8.DecodeRune(p.data[p.pos:])
-			out = append(out, r)
+			if r > 0xFFFF {
+				units += 2
+			} else {
+				units++
+			}
+			if units > maxUnits {
+				return "", errJSON
+			}
+			p.scratch = append(p.scratch, p.data[p.pos:p.pos+size]...)
 			p.pos += size
 		}
 	}

@@ -82,7 +82,7 @@ func readStateFile(path string) (*stateFile, error) {
 
 func writeStateFile(path string, s *stateFile) error {
 	s.SchemaVersion = stateSchema
-	data, err := json.MarshalIndent(s, "", "  ")
+	data, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
@@ -116,7 +116,8 @@ func newClusterID() string {
 }
 
 // parseCertPair verifies a (newest, prev) pair. An empty newest means no
-// certificate; prev without newest is malformed.
+// certificate; prev without newest, mismatched deployments, or prev sequence
+// >= newest sequence is malformed.
 func parseCertPair(trust *TrustStore, newest, prev string) (Certs, error) {
 	var c Certs
 	if newest == "" {
@@ -132,6 +133,12 @@ func parseCertPair(trust *TrustStore, newest, prev string) (Certs, error) {
 	if prev != "" {
 		if c.Prev, err = ParseCertificate([]byte(prev), trust); err != nil {
 			return Certs{}, err
+		}
+		if c.Prev.Claims.DeploymentID != c.Newest.Claims.DeploymentID {
+			return Certs{}, errorf(CodeDeploymentMismatch, "previous certificate is for deployment %s, not %s", c.Prev.Claims.DeploymentID, c.Newest.Claims.DeploymentID)
+		}
+		if c.Prev.Claims.Sequence >= c.Newest.Claims.Sequence {
+			return Certs{}, errorf(CodeMalformed, "previous sequence %d is not below newest %d", c.Prev.Claims.Sequence, c.Newest.Claims.Sequence)
 		}
 	}
 	return c, nil

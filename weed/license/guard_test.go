@@ -9,8 +9,7 @@ import (
 
 func guardWith(reason Reason, cert *Certificate, now int64) *Guard {
 	g := newGuard()
-	g.snap.Store(newSnapshot(reason, cert, testDeployment))
-	g.clock.Store(now)
+	g.setState(newSnapshot(reason, cert, testDeployment), now)
 	return g
 }
 

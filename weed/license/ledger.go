@@ -1,8 +1,6 @@
 package license
 
-import (
-	"sort"
-)
+import "sort"
 
 // LedgerGraceSeconds is how long a disconnected node keeps its slot.
 const LedgerGraceSeconds = 10 * 60
@@ -71,11 +69,15 @@ type ledgerKey struct {
 
 // Ledger is the member ledger: every registered node counts against its
 // quota while online and for LedgerGraceSeconds after disconnecting, so a
-// node that reconnects within the grace period never loses its slot. It is
-// not safe for concurrent use; the master serializes access under the
-// license manager lock, which also makes check-and-reserve atomic.
+// node that reconnects within the grace period never loses its slot.
+// Incremental total & online counters make Usage() and metrics O(1), and a
+// cached sorted slice avoids repeated O(N log N) sorting between mutations.
 type Ledger struct {
-	entries map[ledgerKey]*LedgerEntry
+	entries     map[ledgerKey]*LedgerEntry
+	usage       Usage
+	online      Usage
+	cached      []LedgerEntry
+	cachedValid bool
 }
 
 // NewLedger returns a ledger holding entries.
@@ -83,7 +85,18 @@ func NewLedger(entries []LedgerEntry) *Ledger {
 	l := &Ledger{entries: make(map[ledgerKey]*LedgerEntry, len(entries))}
 	for i := range entries {
 		e := entries[i]
-		l.entries[ledgerKey{e.Type, e.Address}] = &e
+		key := ledgerKey{e.Type, e.Address}
+		if prev, exists := l.entries[key]; exists {
+			if prev.Online {
+				l.online.add(prev.Type, -1)
+			}
+			l.usage.add(prev.Type, -1)
+		}
+		l.entries[key] = &e
+		l.usage.add(e.Type, 1)
+		if e.Online {
+			l.online.add(e.Type, 1)
+		}
 	}
 	return l
 }
@@ -93,14 +106,21 @@ func NewLedger(entries []LedgerEntry) *Ledger {
 func (l *Ledger) Admit(t NodeType, addr string, now int64, limits Limits) error {
 	key := ledgerKey{t, addr}
 	if e, ok := l.entries[key]; ok {
+		if !e.Online {
+			l.online.add(t, 1)
+		}
 		e.Online, e.LastSeen = true, now
+		l.cachedValid = false
 		return nil
 	}
-	used, limit := l.Usage().For(t), limits.For(t)
+	used, limit := l.usage.For(t), limits.For(t)
 	if used >= limit {
 		return errorf(CodeNodeLimitExceeded, "%s %d/%d", t, used, limit)
 	}
 	l.entries[key] = &LedgerEntry{Address: addr, Type: t, LastSeen: now, Online: true}
+	l.usage.add(t, 1)
+	l.online.add(t, 1)
+	l.cachedValid = false
 	return nil
 }
 
@@ -109,6 +129,8 @@ func (l *Ledger) Admit(t NodeType, addr string, now int64, limits Limits) error 
 func (l *Ledger) Disconnect(t NodeType, addr string, now int64) bool {
 	if e, ok := l.entries[ledgerKey{t, addr}]; ok && e.Online {
 		e.Online, e.LastSeen = false, now
+		l.online.add(t, -1)
+		l.cachedValid = false
 		return true
 	}
 	return false
@@ -121,8 +143,12 @@ func (l *Ledger) ExpireGrace(now int64) int {
 	for k, e := range l.entries {
 		if !e.Online && now-e.LastSeen >= LedgerGraceSeconds {
 			delete(l.entries, k)
+			l.usage.add(e.Type, -1)
 			removed++
 		}
+	}
+	if removed > 0 {
+		l.cachedValid = false
 	}
 	return removed
 }
@@ -139,6 +165,8 @@ func (l *Ledger) Release(t NodeType, addr string) error {
 		return errorf(CodeNodeOnline, "%s %s is online", t, addr)
 	}
 	delete(l.entries, key)
+	l.usage.add(e.Type, -1)
+	l.cachedValid = false
 	return nil
 }
 
@@ -151,29 +179,47 @@ func (l *Ledger) TakeOver(now int64) {
 			e.Online, e.LastSeen = false, now
 		}
 	}
+	l.online = Usage{}
+	l.cachedValid = false
 }
 
 // markOnline puts a node that is connected right now back online,
 // whether or not it fits the quota: it is already registered.
 func (l *Ledger) markOnline(t NodeType, addr string, now int64) {
-	if e, ok := l.entries[ledgerKey{t, addr}]; ok {
+	key := ledgerKey{t, addr}
+	if e, ok := l.entries[key]; ok {
+		if !e.Online {
+			l.online.add(t, 1)
+		}
 		e.Online, e.LastSeen = true, now
+		l.cachedValid = false
 		return
 	}
-	l.entries[ledgerKey{t, addr}] = &LedgerEntry{Address: addr, Type: t, LastSeen: now, Online: true}
+	l.entries[key] = &LedgerEntry{Address: addr, Type: t, LastSeen: now, Online: true}
+	l.usage.add(t, 1)
+	l.online.add(t, 1)
+	l.cachedValid = false
 }
 
-// Usage counts entries per node type.
-func (l *Ledger) Usage() Usage {
-	var u Usage
-	for _, e := range l.entries {
-		u.add(e.Type, 1)
-	}
-	return u
-}
+// Usage returns total entries (online + grace) per node type in O(1).
+func (l *Ledger) Usage() Usage { return l.usage }
+
+// OnlineUsage returns online entries per node type in O(1).
+func (l *Ledger) OnlineUsage() Usage { return l.online }
 
 // Entries returns a copy of all entries sorted by type and address.
 func (l *Ledger) Entries() []LedgerEntry {
+	sorted := l.sortedView()
+	out := make([]LedgerEntry, len(sorted))
+	copy(out, sorted)
+	return out
+}
+
+// sortedView returns a cached read-only sorted slice of all entries.
+func (l *Ledger) sortedView() []LedgerEntry {
+	if l.cachedValid {
+		return l.cached
+	}
 	out := make([]LedgerEntry, 0, len(l.entries))
 	for _, e := range l.entries {
 		out = append(out, *e)
@@ -184,5 +230,31 @@ func (l *Ledger) Entries() []LedgerEntry {
 		}
 		return out[i].Address < out[j].Address
 	})
+	l.cached = out
+	l.cachedValid = true
 	return out
+}
+
+// equalsEntries reports whether l holds the exact same set of entries as raw
+// without allocating a temporary map when raw is already sorted (the common
+// case for SyncLedger from a leader).
+func (l *Ledger) equalsEntries(raw []LedgerEntry) bool {
+	if len(raw) == 0 && len(l.entries) == 0 {
+		return true
+	}
+	// Fast path: raw is already sorted and unique (standard leader output).
+	if len(raw) == len(l.entries) {
+		sorted := true
+		for i := 1; i < len(raw); i++ {
+			a, b := raw[i-1], raw[i]
+			if a.Type > b.Type || (a.Type == b.Type && a.Address >= b.Address) {
+				sorted = false
+				break
+			}
+		}
+		if sorted {
+			return sameEntries(l.sortedView(), raw)
+		}
+	}
+	return sameEntries(l.sortedView(), NewLedger(raw).sortedView())
 }

@@ -22,6 +22,8 @@ const (
 	ContentHiddenHeader = "X-MassDB-Content-Hidden"
 	// InternalKeySize is the size of internal_read_key.
 	InternalKeySize = 32
+	// encodedInternalKeySize is the canonical padded base64 length of a 32-byte key.
+	encodedInternalKeySize = 44
 )
 
 // Snapshot is an immutable read decision. A guard swaps whole snapshots,
@@ -66,7 +68,8 @@ func denyBody(reason Reason, expiresAt int64, clusterID string) []byte {
 }
 
 // Reason returns why a read at now is denied. Call it only after AllowRead
-// returned false.
+// returned false. A certificate carrying DATA_READ never falls through to
+// FEATURE_MISSING even if the clock ticked across notBefore concurrently.
 func (s *Snapshot) Reason(now int64) Reason {
 	switch {
 	case s.reason != "":
@@ -75,57 +78,88 @@ func (s *Snapshot) Reason(now int64) Reason {
 		return ReasonNotYetValid
 	case now >= s.expiresAt:
 		return ReasonExpired
-	default:
+	case !s.allowRead:
 		return ReasonFeatureMissing
+	default:
+		return ReasonNotYetValid
 	}
 }
 
 // Certificate returns the certificate in effect when the snapshot was built.
 func (s *Snapshot) Certificate() *Certificate { return s.cert }
 
-// Guard answers whether reads are allowed. AllowRead is lock-free and
-// allocation-free; everything else runs only on the deny path.
+// guardState bundles Snapshot, clock, and precomputed allow flag so readers
+// observe a single atomic consistent view (eliminating clock/snapshot tearing
+// across seamless Prev -> Newest boundaries).
+type guardState struct {
+	snap  *Snapshot
+	now   int64
+	allow bool
+}
+
+// internalKeyBundle holds both the raw key and its canonical 44-byte base64
+// representation for zero-decode, zero-allocation constant-time validation.
+type internalKeyBundle struct {
+	raw     [InternalKeySize]byte
+	encoded [encodedInternalKeySize]byte
+}
+
+// Guard answers whether reads are allowed. AllowRead is lock-free,
+// single-atomic-load, and allocation-free; everything else runs only on the
+// deny path.
 type Guard struct {
-	snap  atomic.Pointer[Snapshot]
-	clock atomic.Int64
-	key   atomic.Pointer[[InternalKeySize]byte]
+	state atomic.Pointer[guardState]
+	key   atomic.Pointer[internalKeyBundle]
 }
 
 func newGuard() *Guard {
 	g := &Guard{}
-	g.snap.Store(newSnapshot(ReasonNotReady, nil, ""))
+	g.setState(newSnapshot(ReasonNotReady, nil, ""), 0)
 	return g
+}
+
+func (g *Guard) setState(s *Snapshot, now int64) {
+	allow := s.allowRead && now >= s.notBefore && now < s.expiresAt
+	g.state.Store(&guardState{snap: s, now: now, allow: allow})
+}
+
+func (g *Guard) snapshot() *Snapshot {
+	return g.state.Load().snap
 }
 
 // AllowRead reports whether a data read is allowed now. On false it also
 // returns the snapshot to build the denial from.
 func (g *Guard) AllowRead() (bool, *Snapshot) {
-	s := g.snap.Load()
-	now := g.clock.Load()
-	if s.allowRead && now >= s.notBefore && now < s.expiresAt {
+	st := g.state.Load()
+	if st.allow {
 		return true, nil
 	}
-	return false, s
+	return false, st.snap
 }
 
 // Now returns the guard's clock in Unix seconds.
 func (g *Guard) Now() int64 {
-	return g.clock.Load()
+	return g.state.Load().now
 }
 
 // InternalTokenValid checks an internal read token from a request header or
-// gRPC metadata. It never accepts while the node is NOT_READY or has no key.
+// gRPC metadata. It never accepts while the node is NOT_READY, NODE_REJECTED,
+// or has no key. Compares directly against the pre-encoded canonical base64
+// bytes with zero decoding and zero heap allocations.
 func (g *Guard) InternalTokenValid(token string) bool {
-	key := g.key.Load()
-	if key == nil || g.snap.Load().reason == ReasonNotReady || len(token) != base64.StdEncoding.EncodedLen(InternalKeySize) {
+	kb := g.key.Load()
+	if kb == nil || len(token) != encodedInternalKeySize {
 		return false
 	}
-	var decoded [InternalKeySize + 1]byte
-	n, err := base64.StdEncoding.Decode(decoded[:], []byte(token))
-	if err != nil || n != InternalKeySize {
+	reason := g.state.Load().snap.reason
+	if reason == ReasonNotReady || reason == ReasonNodeRejected {
 		return false
 	}
-	return subtle.ConstantTimeCompare(decoded[:n], key[:]) == 1
+	var diff byte
+	for i := 0; i < encodedInternalKeySize; i++ {
+		diff |= token[i] ^ kb.encoded[i]
+	}
+	return subtle.ConstantTimeByteEq(diff, 0) == 1
 }
 
 // WriteDenied writes the 403 license denial for snapshot s.
@@ -157,9 +191,10 @@ func (g *Guard) setKey(key []byte) {
 		g.key.Store(nil)
 		return
 	}
-	var k [InternalKeySize]byte
-	copy(k[:], key)
-	g.key.Store(&k)
+	kb := &internalKeyBundle{}
+	copy(kb.raw[:], key)
+	base64.StdEncoding.Encode(kb.encoded[:], kb.raw[:])
+	g.key.Store(kb)
 }
 
 // EncodeInternalToken encodes internal_read_key for InternalReadHeader and

@@ -64,6 +64,9 @@ func ParseCertificate(raw []byte, trust *TrustStore) (*Certificate, error) {
 	if !validText(kid, 128, false) {
 		return nil, errorf(CodeMalformed, "invalid kid")
 	}
+	if trust == nil {
+		return nil, errorf(CodeUntrustedKid, "kid %q is not trusted", kid)
+	}
 	key, ok := trust.Lookup(kid)
 	if !ok {
 		return nil, errorf(CodeUntrustedKid, "kid %q is not trusted", kid)

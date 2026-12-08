@@ -245,21 +245,28 @@ func (c ClockState) RepairOnImport(imported *Certificate, now int64) ClockState 
 	return c
 }
 
-// Merge applies a peer's clock state: a newer repair wins outright, even
-// when it lowers the watermark; the same repair keeps the higher
-// watermark; an older repair is ignored so a late request cannot raise the
-// watermark again. The peer's watermark counts at most as this master's
-// now first: CLOCK_SUSPECT is about this master's clock falling behind its
-// own past, and a peer whose clock runs ahead is a skew, not a rollback
-// (plan 4.5, revised 2026-10-25).
+// Merge applies a peer's clock state:
+//   - a newer repair lowers the watermark ONLY when in.Watermark <= now
+//     (issued_at <= local now, preventing future-issued renewals from erasing
+//     CLOCK_SUSPECT on a rolled-back master); otherwise a suspect local master
+//     keeps its high watermark while a healthy master caps at local now.
+//   - the same repair keeps the higher watermark, capped at local now so peer
+//     clock skew ahead of local now never induces CLOCK_SUSPECT.
+//   - an older repair is ignored.
 func (c ClockState) Merge(in ClockState, now int64) ClockState {
-	if in.Watermark > now {
-		in.Watermark = now
-	}
 	switch {
 	case in.RepairSeq > c.RepairSeq:
-		return in
+		if in.Watermark <= now {
+			return in
+		}
+		if c.Suspect(now) {
+			return ClockState{Watermark: c.Watermark, RepairSeq: in.RepairSeq}
+		}
+		return ClockState{Watermark: now, RepairSeq: in.RepairSeq}
 	case in.RepairSeq == c.RepairSeq:
+		if in.Watermark > now {
+			in.Watermark = now
+		}
 		return c.Advance(in.Watermark)
 	default:
 		return c

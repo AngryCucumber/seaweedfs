@@ -96,17 +96,31 @@ func claimsFromJSON(obj map[string]interface{}) (*Claims, error) {
 	if !text("license_id", false, &c.LicenseID) {
 		return nil, malformed("license_id")
 	}
-	for name, dst := range map[string]*string{"issuer": &c.Issuer, "customer_id": &c.CustomerID, "edition": &c.Edition} {
-		if !text(name, true, dst) {
-			return nil, malformed(name)
+	for _, f := range []struct {
+		name string
+		dst  *string
+	}{
+		{"issuer", &c.Issuer},
+		{"customer_id", &c.CustomerID},
+		{"edition", &c.Edition},
+	} {
+		if !text(f.name, true, f.dst) {
+			return nil, malformed(f.name)
 		}
 	}
 	if c.DeploymentID, ok = obj["deployment_id"].(string); !ok || !canonicalUUID.MatchString(c.DeploymentID) {
 		return nil, malformed("deployment_id")
 	}
-	for name, dst := range map[string]*int64{"issued_at": &c.IssuedAt, "not_before": &c.NotBefore, "expires_at": &c.ExpiresAt} {
-		if !integer(name, 0, maxEpochSecond, dst) {
-			return nil, malformed(name)
+	for _, f := range []struct {
+		name string
+		dst  *int64
+	}{
+		{"issued_at", &c.IssuedAt},
+		{"not_before", &c.NotBefore},
+		{"expires_at", &c.ExpiresAt},
+	} {
+		if !integer(f.name, 0, maxEpochSecond, f.dst) {
+			return nil, malformed(f.name)
 		}
 	}
 	if c.IssuedAt > c.ExpiresAt || c.NotBefore >= c.ExpiresAt {
@@ -133,14 +147,19 @@ func claimsFromJSON(obj map[string]interface{}) (*Claims, error) {
 	if !ok || !exactFields(limits, "max_master_nodes", "max_volume_servers", "max_filers") {
 		return nil, malformed("limits")
 	}
-	for name, dst := range map[string]*int64{
-		"max_master_nodes": &c.Limits.MaxMasterNodes, "max_volume_servers": &c.Limits.MaxVolumeServers, "max_filers": &c.Limits.MaxFilers,
+	for _, f := range []struct {
+		name string
+		dst  *int64
+	}{
+		{"max_master_nodes", &c.Limits.MaxMasterNodes},
+		{"max_volume_servers", &c.Limits.MaxVolumeServers},
+		{"max_filers", &c.Limits.MaxFilers},
 	} {
-		v, isInt := limits[name].(int64)
+		v, isInt := limits[f.name].(int64)
 		if !isInt || v < 1 || v > maxNodeLimit {
-			return nil, malformed("limits." + name)
+			return nil, malformed("limits." + f.name)
 		}
-		*dst = v
+		*f.dst = v
 	}
 	return c, nil
 }
