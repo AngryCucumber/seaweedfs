@@ -104,7 +104,9 @@ type FilerServer struct {
 	knownListenersLock sync.Mutex
 	knownListeners     map[int32]int32
 
-	license *license.Node
+	license         *license.Node
+	licenseStop     chan struct{}
+	licenseStopOnce sync.Once
 }
 
 func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption) (fs *FilerServer, err error) {
@@ -141,6 +143,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		grpcDialOption:        security.LoadClientTLS(util.GetViper(), "grpc.filer"),
 		knownListeners:        make(map[int32]int32),
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
+		licenseStop:           make(chan struct{}),
 	}
 	fs.listenersCond = sync.NewCond(&fs.listenersLock)
 
@@ -156,7 +159,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		}
 	})
 	fs.filer.Cipher = option.Cipher
-	fs.license = newLicenseNode(option.DefaultStoreDir)
+	fs.license = newLicenseNode(option.DefaultStoreDir, fs.licenseStop)
 	fs.filer.MasterClient.OnLicenseUpdate = fs.applyLicenseUpdate
 	var bootstrap bootstrapGate
 	fs.filer.MasterClient.OnLicenseReject = func(message string) {
@@ -164,6 +167,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		if fs.license.Reject() {
 			glog.Errorf("license: master refused this filer: %s; reads are denied until it registers", message)
 		}
+		filer.SetInternalReadToken(nil)
 		bootstrap.refuse(fmt.Errorf("master refused this filer: %s", message))
 	}
 	if option.SaveToFilerLimit > 0 {
@@ -246,6 +250,11 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 
 	grace.OnReload(fs.Reload)
 	grace.OnInterrupt(func() {
+		fs.licenseStopOnce.Do(func() {
+			if fs.licenseStop != nil {
+				close(fs.licenseStop)
+			}
+		})
 		fs.filer.Shutdown()
 	})
 

@@ -440,11 +440,6 @@ func init() {
 	Gather.MustRegister(VolumeServerHandlerCounter)
 	Gather.MustRegister(BuildInfoGauge)
 	Gather.MustRegister(LicenseDeniedReadsCounter)
-	Gather.MustRegister(LicenseStateGauge)
-	Gather.MustRegister(LicenseExpiresAtGauge)
-	Gather.MustRegister(LicenseNodesOnlineGauge)
-	Gather.MustRegister(LicenseNodesGraceGauge)
-	Gather.MustRegister(LicenseNodesLimitGauge)
 	Gather.MustRegister(VolumeServerRequestHistogram)
 	Gather.MustRegister(VolumeServerInFlightRequestsGauge)
 	Gather.MustRegister(VolumeServerVacuumingCompactCounter)
@@ -474,6 +469,21 @@ func init() {
 func SetBuildInfo(version, commit, sizeLimit string) {
 	BuildInfoGauge.Reset()
 	BuildInfoGauge.WithLabelValues(version, commit, sizeLimit, runtime.GOOS, runtime.GOARCH).Set(1)
+}
+
+var registerMasterLicenseMetricsOnce sync.Once
+
+// RegisterMasterLicenseMetrics registers master-only license gauges so
+// non-master processes (volume, filer, s3, mount) never emit a bogus
+// SeaweedFS_license_expires_at_seconds 0 gauge.
+func RegisterMasterLicenseMetrics() {
+	registerMasterLicenseMetricsOnce.Do(func() {
+		Gather.MustRegister(LicenseStateGauge)
+		Gather.MustRegister(LicenseExpiresAtGauge)
+		Gather.MustRegister(LicenseNodesOnlineGauge)
+		Gather.MustRegister(LicenseNodesGraceGauge)
+		Gather.MustRegister(LicenseNodesLimitGauge)
+	})
 }
 
 func LoopPushingMetric(name, instance, addr string, intervalSeconds int) {

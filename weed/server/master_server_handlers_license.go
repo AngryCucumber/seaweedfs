@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"strings"
 
 	"github.com/gorilla/mux"
 
@@ -132,13 +132,18 @@ func readLicenseCertificate(w http.ResponseWriter, r *http.Request) ([]byte, err
 		var mbe *http.MaxBytesError
 		return errors.As(err, &mbe)
 	}
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err == nil && mediaType == "multipart/form-data" {
 		if err := r.ParseMultipartForm(license.MaxRequestBytes); err != nil {
 			if isTooLarge(err) {
 				return nil, tooLarge
 			}
 			return nil, &license.Error{Code: license.CodeMalformed, Message: "cannot parse the multipart form"}
 		}
+		defer func() {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
+		}()
 		f, _, err := r.FormFile("file")
 		if err != nil {
 			return nil, &license.Error{Code: license.CodeMalformed, Message: `the multipart form has no "file" field`}

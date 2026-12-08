@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"path/filepath"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -24,9 +25,19 @@ const (
 	licensePathFilerGrpc  = "filer_grpc_hidden"
 )
 
+// Pre-bound denied-read counters avoid Prometheus CounterVec label hashing and
+// mutex contention on the hot denial path.
+var (
+	deniedCounterVolumeHttp = stats.LicenseDeniedReadsCounter.WithLabelValues("volumeServer", licensePathVolumeHttp)
+	deniedCounterVolumeGrpc = stats.LicenseDeniedReadsCounter.WithLabelValues("volumeServer", licensePathVolumeGrpc)
+	deniedCounterFilerHttp  = stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerHttp)
+	deniedCounterFilerProxy = stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerProxy)
+	deniedCounterFilerGrpc  = stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerGrpc)
+)
+
 // newLicenseNode creates the license state of a volume server or filer,
 // cached in cacheDir; an empty cacheDir disables the cache.
-func newLicenseNode(cacheDir string) *license.Node {
+func newLicenseNode(cacheDir string, stop <-chan struct{}) *license.Node {
 	trust, err := license.DefaultTrustStore()
 	if err != nil {
 		glog.Fatalf("license: %v", err)
@@ -36,7 +47,7 @@ func newLicenseNode(cacheDir string) *license.Node {
 		cachePath = filepath.Join(cacheDir, license.CacheFileName)
 	}
 	n := license.NewNode(trust, cachePath)
-	go n.Run(nil)
+	go n.Run(stop)
 	return n
 }
 
@@ -62,8 +73,10 @@ func licenseHttpReadAllowed(n *license.Node, w http.ResponseWriter, r *http.Requ
 	if ok {
 		return true
 	}
-	if acceptToken && guard.InternalTokenValid(r.Header.Get(license.InternalReadHeader)) {
-		return true
+	if acceptToken {
+		if vals := r.Header.Values(license.InternalReadHeader); len(vals) == 1 && guard.InternalTokenValid(vals[0]) {
+			return true
+		}
 	}
 	guard.WriteDenied(w, snap)
 	licenseNoteDenied(n, snap, server, path)
@@ -107,6 +120,9 @@ func licenseGrpcTokenValid(n *license.Node, ctx context.Context) bool {
 // licenseOutgoingContext adds the internal read token to a gRPC call made
 // for internal maintenance, if this node has the key.
 func licenseOutgoingContext(n *license.Node, ctx context.Context) context.Context {
+	if n == nil {
+		return ctx
+	}
 	key := n.InternalKey()
 	if key == nil {
 		return ctx
@@ -116,13 +132,42 @@ func licenseOutgoingContext(n *license.Node, ctx context.Context) context.Contex
 
 // licenseInternalToken returns the encoded internal read token, or "".
 func (vs *VolumeServer) licenseInternalToken() string {
+	if vs.license == nil {
+		return ""
+	}
 	if key := vs.license.InternalKey(); key != nil {
 		return license.EncodeInternalToken(key)
 	}
 	return ""
 }
 
+func licenseDeniedCounter(server, path string) prometheus.Counter {
+	switch path {
+	case licensePathVolumeHttp:
+		if server == "volumeServer" {
+			return deniedCounterVolumeHttp
+		}
+	case licensePathVolumeGrpc:
+		if server == "volumeServer" {
+			return deniedCounterVolumeGrpc
+		}
+	case licensePathFilerHttp:
+		if server == "filer" {
+			return deniedCounterFilerHttp
+		}
+	case licensePathFilerProxy:
+		if server == "filer" {
+			return deniedCounterFilerProxy
+		}
+	case licensePathFilerGrpc:
+		if server == "filer" {
+			return deniedCounterFilerGrpc
+		}
+	}
+	return stats.LicenseDeniedReadsCounter.WithLabelValues(server, path)
+}
+
 func licenseNoteDenied(n *license.Node, snap *license.Snapshot, server, path string) {
-	stats.LicenseDeniedReadsCounter.WithLabelValues(server, path).Inc()
+	licenseDeniedCounter(server, path).Inc()
 	n.LogDenied(path, snap.Reason(n.Guard().Now()))
 }

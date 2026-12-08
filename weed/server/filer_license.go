@@ -5,10 +5,12 @@ import (
 	"context"
 	"net/http"
 	"path"
+	"slices"
 	"strings"
-	"sync/atomic"
+	"sync"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -40,8 +42,25 @@ var licenseKvOffsetPrefixes = [][]byte{
 // path (util.JoinPath), so the decision uses the resolved path of the
 // entry: dir "/etc/../data" or name "../data/a" under "/etc" is /data.
 func licenseContentExempt(dir, name string) bool {
+	// Zero-allocation fast path when dir is already canonical (starts with '/',
+	// no "//", no "/." segments, no trailing '/' except root) and name is a
+	// single canonical path segment.
+	if len(dir) > 0 && dir[0] == '/' &&
+		len(name) > 0 && name != "." && name != ".." &&
+		strings.IndexByte(name, '/') < 0 &&
+		(len(dir) == 1 || dir[len(dir)-1] != '/') &&
+		strings.Index(dir, "//") < 0 &&
+		strings.Index(dir, "/.") < 0 {
+		return isCleanPathExempt(dir, name)
+	}
 	full := path.Clean(dir + "/" + name)
-	dir, name = path.Dir(full), path.Base(full)
+	if !strings.HasPrefix(full, "/") {
+		return false
+	}
+	return isCleanPathExempt(path.Dir(full), path.Base(full))
+}
+
+func isCleanPathExempt(dir, name string) bool {
 	if dir == "/etc" || strings.HasPrefix(dir, filer.DirectoryEtcRoot) {
 		return true
 	}
@@ -54,16 +73,31 @@ func licenseContentExempt(dir, name string) bool {
 // licenseContentFilter hides inline file content in the entries one gRPC
 // call sends while the license denies reads (contract 5.3, G1). Filers
 // calling each other present the internal read token and see everything.
-// The token is looked up once, the first time it matters.
+// The token string is extracted from gRPC metadata once and validated against
+// the live guard on each denied entry so key rotation or rejection takes
+// effect immediately on long-lived streams.
 type licenseContentFilter struct {
-	ctx      context.Context
-	node     *license.Node
-	checked  bool
-	internal bool
+	ctx       context.Context
+	node      *license.Node
+	extracted bool
+	hasToken  bool
+	token     string
 }
 
 func (fs *FilerServer) newLicenseContentFilter(ctx context.Context) *licenseContentFilter {
 	return &licenseContentFilter{ctx: ctx, node: fs.license}
+}
+
+func (f *licenseContentFilter) isInternal(guard *license.Guard) bool {
+	if !f.extracted {
+		values := metadata.ValueFromIncomingContext(f.ctx, license.InternalReadMetadataKey)
+		if len(values) == 1 {
+			f.hasToken = true
+			f.token = values[0]
+		}
+		f.extracted = true
+	}
+	return f.hasToken && guard.InternalTokenValid(f.token)
 }
 
 // apply hides the inline content of e, sent as an entry of directory dir,
@@ -72,21 +106,18 @@ func (f *licenseContentFilter) apply(dir string, e *filer_pb.Entry) {
 	if e == nil || len(e.Content) == 0 {
 		return
 	}
-	ok, snap := f.node.Guard().AllowRead()
+	guard := f.node.Guard()
+	ok, snap := guard.AllowRead()
 	if ok {
 		return
 	}
-	if !f.checked {
-		f.internal = licenseGrpcTokenValid(f.node, f.ctx)
-		f.checked = true
-	}
-	if f.internal || licenseContentExempt(dir, e.Name) {
+	if f.isInternal(guard) || licenseContentExempt(dir, e.Name) {
 		return
 	}
 	if e.Attributes == nil {
 		e.Attributes = &filer_pb.FuseAttributes{}
 	}
-	if e.Attributes.FileSize == 0 {
+	if e.Attributes.FileSize < uint64(len(e.Content)) {
 		e.Attributes.FileSize = uint64(len(e.Content))
 	}
 	e.Content = nil
@@ -120,7 +151,7 @@ func (fs *FilerServer) licenseHideEntry(entry *filer.Entry) (*filer.Entry, bool)
 		return entry, false
 	}
 	hidden := *entry
-	if hidden.FileSize == 0 {
+	if hidden.FileSize < uint64(len(entry.Content)) {
 		hidden.FileSize = uint64(len(entry.Content))
 	}
 	hidden.Content = nil
@@ -190,6 +221,7 @@ func (fs *FilerServer) hardLinkEntry(ctx context.Context, id []byte) (*filer.Ent
 	if err := entry.DecodeAttributesAndChunks(blob); err != nil {
 		return nil, err
 	}
+	filer_pb.AfterEntryDeserialization(entry.GetChunks())
 	return entry, nil
 }
 
@@ -223,15 +255,83 @@ func mergeHiddenContent(existing *filer.Entry, in *filer_pb.Entry) error {
 // no chunks, the stored remote object and the size of the stored content.
 // Clients of earlier versions (weed mount, filer.sync, an S3 gateway) drop
 // the flag they do not know, and their chmod, touch or setfattr of a file
-// whose content was hidden would otherwise store it empty. Such an entry
-// reads as zeros, so no client means it, whatever the license state: the
-// entry may have been read while reads were denied and written back after
-// a renewal (8.23 item M5).
+// whose content was hidden would otherwise store it empty (8.23 item M5).
+// To avoid silently resurrecting old inline bytes over an intentional sparse
+// zero overwrite under a valid license, require either a metadata change or
+// a denied license state (and reject if an existing MD5 was explicitly altered).
 func licenseKeepsStoredContent(existing *filer.Entry, in *filer_pb.Entry) bool {
-	return existing != nil && len(existing.Content) > 0 && len(in.Content) == 0 &&
-		len(existing.GetChunks()) == 0 && len(in.GetChunks()) == 0 &&
-		filer.FileSize(in) == uint64(len(existing.Content)) && existing.Size() == uint64(len(existing.Content)) &&
-		proto.Equal(existing.Remote, in.RemoteEntry)
+	return licenseKeepsStoredContentWithMode(existing, in, true)
+}
+
+func licenseKeepsStoredContentWithMode(existing *filer.Entry, in *filer_pb.Entry, allowRead bool) bool {
+	if existing == nil || len(existing.Content) == 0 || len(in.Content) != 0 ||
+		len(existing.GetChunks()) != 0 || len(in.GetChunks()) != 0 ||
+		filer.FileSize(in) != uint64(len(existing.Content)) || existing.Size() != uint64(len(existing.Content)) ||
+		!proto.Equal(existing.Remote, in.RemoteEntry) {
+		return false
+	}
+	if len(existing.Md5) > 0 && (in.Attributes == nil || !bytes.Equal(existing.Md5, in.Attributes.Md5)) {
+		return false
+	}
+	if allowRead && !hasMetadataMutation(existing, in) {
+		// Under a valid license, if no metadata field changed, the caller's
+		// only requested change was clearing inline Content (e.g. a sparse
+		// zero write); do not resurrect old bytes.
+		return false
+	}
+	return true
+}
+
+func hasMetadataMutation(existing *filer.Entry, in *filer_pb.Entry) bool {
+	if !bytes.Equal(existing.HardLinkId, in.HardLinkId) ||
+		existing.HardLinkCounter != in.HardLinkCounter ||
+		existing.Quota != in.Quota ||
+		!equalExtendedMap(existing.Extended, in.Extended) {
+		return true
+	}
+	attr := in.Attributes
+	if attr == nil {
+		return false
+	}
+	if uint32(existing.Mode) != attr.FileMode ||
+		existing.Uid != attr.Uid ||
+		existing.Gid != attr.Gid ||
+		existing.Mime != attr.Mime ||
+		existing.TtlSec != attr.TtlSec ||
+		existing.UserName != attr.UserName ||
+		existing.SymlinkTarget != attr.SymlinkTarget ||
+		existing.Rdev != attr.Rdev ||
+		!slices.Equal(existing.GroupNames, attr.GroupName) {
+		return true
+	}
+	if attr.Mtime != 0 && existing.Mtime.Unix() != attr.Mtime {
+		return true
+	}
+	if attr.Crtime != 0 && existing.Crtime.Unix() != attr.Crtime {
+		return true
+	}
+	return false
+}
+
+func equalExtendedMap(a, b map[string][]byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !bytes.Equal(va, vb) {
+			return false
+		}
+	}
+	return true
+}
+
+func (fs *FilerServer) licenseAllowRead() bool {
+	if fs.license == nil {
+		return true
+	}
+	ok, _ := fs.license.Guard().AllowRead()
+	return ok
 }
 
 func sameChunks(a, b []*filer_pb.FileChunk) bool {
@@ -275,22 +375,30 @@ func (fs *FilerServer) licenseKvDenied(snap *license.Snapshot) error {
 // license yet, quota full) waits for the master and bootstraps once
 // admitted (8.23 item M1).
 type bootstrapGate struct {
-	abort atomic.Pointer[context.CancelCauseFunc]
+	mu    sync.Mutex
+	abort context.CancelCauseFunc
 }
 
 // start returns the context of a bootstrap; done ends it.
 func (g *bootstrapGate) start() (ctx context.Context, done func()) {
 	ctx, abort := context.WithCancelCause(context.Background())
-	g.abort.Store(&abort)
+	g.mu.Lock()
+	g.abort = abort
+	g.mu.Unlock()
 	return ctx, func() {
-		g.abort.CompareAndSwap(&abort, nil)
+		g.mu.Lock()
+		g.abort = nil
+		g.mu.Unlock()
 		abort(nil)
 	}
 }
 
 // refuse stops the running bootstrap, if any, with cause.
 func (g *bootstrapGate) refuse(cause error) {
-	if abort := g.abort.Load(); abort != nil {
-		(*abort)(cause)
+	g.mu.Lock()
+	abort := g.abort
+	g.mu.Unlock()
+	if abort != nil {
+		abort(cause)
 	}
 }

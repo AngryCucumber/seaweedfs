@@ -109,6 +109,14 @@ func (s *RaftServer) updatePeers() {
 		}
 		existsPeerName[string(server.ID)] = true
 	}
+	// Remove obsolete non-leader peers before adding new ones so replacing a
+	// master when already at max_master_nodes does not trip the node quota.
+	for peer := range existsPeerName {
+		if _, found := s.peers[peer]; !found {
+			glog.V(0).Infof("removing old peer: %s", peer)
+			remove(peer)
+		}
+	}
 	for _, peer := range s.peers {
 		peerName := string(peer)
 		if peerName == peerLeader || existsPeerName[peerName] {
@@ -117,12 +125,6 @@ func (s *RaftServer) updatePeers() {
 		glog.V(0).Infof("adding new peer: %s", peerName)
 		if err := s.license.JoinMaster(ctx, peerName, peer.ToGrpcAddress(), true); err != nil {
 			glog.Warningf("adding raft peer %s: %v", peerName, err)
-		}
-	}
-	for peer := range existsPeerName {
-		if _, found := s.peers[peer]; !found {
-			glog.V(0).Infof("removing old peer: %s", peer)
-			remove(peer)
 		}
 	}
 	if _, found := s.peers[peerLeader]; !found {

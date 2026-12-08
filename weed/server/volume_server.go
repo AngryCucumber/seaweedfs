@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 
@@ -54,6 +55,11 @@ type VolumeServer struct {
 	isHeartbeating          bool
 	stopChan                chan bool
 	license                 *license.Node
+	licenseStop             chan struct{}
+	licenseStopOnce         sync.Once
+	knownVolMu              sync.Mutex
+	knownVolServers         map[string]struct{}
+	knownVolRefreshedAt     time.Time
 }
 
 func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
@@ -98,6 +104,7 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 		fileSizeLimitBytes:            int64(fileSizeLimitMB) * 1024 * 1024,
 		isHeartbeating:                true,
 		stopChan:                      make(chan bool),
+		licenseStop:                   make(chan struct{}),
 		inFlightUploadDataLimitCond:   sync.NewCond(new(sync.Mutex)),
 		inFlightDownloadDataLimitCond: sync.NewCond(new(sync.Mutex)),
 		concurrentUploadLimit:         concurrentUploadLimit,
@@ -116,7 +123,7 @@ func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
 	if len(folders) > 0 {
 		licenseCacheDir = util.ResolvePath(folders[0])
 	}
-	vs.license = newLicenseNode(licenseCacheDir)
+	vs.license = newLicenseNode(licenseCacheDir, vs.licenseStop)
 
 	vs.checkWithMaster()
 
@@ -163,8 +170,81 @@ func (vs *VolumeServer) LoadNewVolumes() {
 
 func (vs *VolumeServer) Shutdown() {
 	glog.V(0).Infoln("Shutting down volume server...")
+	vs.licenseStopOnce.Do(func() {
+		if vs.licenseStop != nil {
+			close(vs.licenseStop)
+		}
+	})
 	vs.store.Close()
 	glog.V(0).Infoln("Shut down successfully!")
+}
+
+// isClusterVolumeServer verifies that addr matches a volume server currently
+// registered in the cluster topology on the master. Internal read tokens are
+// only attached to VolumeCopy / VolumeEcShardsCopy / VolumeTailReceiver calls
+// targeting verified cluster members, preventing SSRF exfiltration of
+// internal_read_key to caller-supplied addresses.
+func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.ServerAddress) bool {
+	target, err := safeMasterGrpcAddress(string(addr))
+	if err != nil {
+		return false
+	}
+	const (
+		cacheTTL        = 5 * time.Second
+		minRefreshDelay = time.Second
+		masterRPCTimeout = 3 * time.Second
+	)
+	now := time.Now()
+	vs.knownVolMu.Lock()
+	if vs.knownVolServers != nil && now.Sub(vs.knownVolRefreshedAt) < cacheTTL {
+		if _, ok := vs.knownVolServers[target]; ok {
+			vs.knownVolMu.Unlock()
+			return true
+		}
+		if now.Sub(vs.knownVolRefreshedAt) < minRefreshDelay {
+			vs.knownVolMu.Unlock()
+			return false
+		}
+	}
+	vs.knownVolMu.Unlock()
+
+	master := vs.GetMaster(ctx)
+	if master == "" {
+		return false
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, masterRPCTimeout)
+	defer cancel()
+	servers := make(map[string]struct{})
+	err = pb.WithMasterClient(false, master, vs.grpcDialOption, false, func(client master_pb.SeaweedClient) error {
+		resp, err := client.VolumeList(queryCtx, &master_pb.VolumeListRequest{})
+		if err != nil {
+			return err
+		}
+		if resp.TopologyInfo == nil {
+			return nil
+		}
+		for _, dc := range resp.TopologyInfo.DataCenterInfos {
+			for _, rack := range dc.RackInfos {
+				for _, dn := range rack.DataNodeInfos {
+					sa := pb.NewServerAddressFromDataNode(dn)
+					if gaddr, gerr := safeMasterGrpcAddress(string(sa)); gerr == nil {
+						servers[gaddr] = struct{}{}
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		glog.V(1).Infof("license: verify volume peer %s against master %s: %v", addr, master, err)
+		return false
+	}
+	vs.knownVolMu.Lock()
+	vs.knownVolServers = servers
+	vs.knownVolRefreshedAt = time.Now()
+	_, ok := servers[target]
+	vs.knownVolMu.Unlock()
+	return ok
 }
 
 func (vs *VolumeServer) Reload() {

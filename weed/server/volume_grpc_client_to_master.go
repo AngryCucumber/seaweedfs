@@ -3,11 +3,14 @@ package weed_server
 import (
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -168,14 +171,26 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 		}
 	}()
 
+	handleSendErr := func(sendErr error) (pb.ServerAddress, error) {
+		select {
+		case recvErr := <-doneChan:
+			if recvErr != nil {
+				vs.maybeLicenseReject(masterAddress, recvErr)
+				return newLeader, recvErr
+			}
+		case <-time.After(200 * time.Millisecond):
+		}
+		return "", sendErr
+	}
+
 	if err = stream.Send(vs.collectHeartbeat()); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
-		return "", err
+		return handleSendErr(err)
 	}
 
 	if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
 		glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
-		return "", err
+		return handleSendErr(err)
 	}
 
 	volumeTickChan := time.NewTicker(sleepInterval)
@@ -190,10 +205,11 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 		select {
 		case volumeMessage := <-vs.store.NewVolumesChan:
 			deltaBeat := &master_pb.Heartbeat{
-				Ip:         ip,
-				Port:       port,
-				DataCenter: dataCenter,
-				Rack:       rack,
+				Ip:              ip,
+				Port:            port,
+				DataCenter:      dataCenter,
+				Rack:            rack,
+				LicenseInstance: license.Instance,
 				NewVolumes: []*master_pb.VolumeShortInformationMessage{
 					&volumeMessage,
 				},
@@ -201,14 +217,15 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 			glog.V(0).Infof("volume server %s:%d adds volume %d", vs.store.Ip, vs.store.Port, volumeMessage.Id)
 			if err = stream.Send(deltaBeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
-				return "", err
+				return handleSendErr(err)
 			}
 		case ecShardMessage := <-vs.store.NewEcShardsChan:
 			deltaBeat := &master_pb.Heartbeat{
-				Ip:         ip,
-				Port:       port,
-				DataCenter: dataCenter,
-				Rack:       rack,
+				Ip:              ip,
+				Port:            port,
+				DataCenter:      dataCenter,
+				Rack:            rack,
+				LicenseInstance: license.Instance,
 				NewEcShards: []*master_pb.VolumeEcShardInformationMessage{
 					&ecShardMessage,
 				},
@@ -217,14 +234,15 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 				erasure_coding.ShardBits(ecShardMessage.EcIndexBits).ShardIds())
 			if err = stream.Send(deltaBeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
-				return "", err
+				return handleSendErr(err)
 			}
 		case volumeMessage := <-vs.store.DeletedVolumesChan:
 			deltaBeat := &master_pb.Heartbeat{
-				Ip:         ip,
-				Port:       port,
-				DataCenter: dataCenter,
-				Rack:       rack,
+				Ip:              ip,
+				Port:            port,
+				DataCenter:      dataCenter,
+				Rack:            rack,
+				LicenseInstance: license.Instance,
 				DeletedVolumes: []*master_pb.VolumeShortInformationMessage{
 					&volumeMessage,
 				},
@@ -232,14 +250,15 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 			glog.V(0).Infof("volume server %s:%d deletes volume %d", vs.store.Ip, vs.store.Port, volumeMessage.Id)
 			if err = stream.Send(deltaBeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
-				return "", err
+				return handleSendErr(err)
 			}
 		case ecShardMessage := <-vs.store.DeletedEcShardsChan:
 			deltaBeat := &master_pb.Heartbeat{
-				Ip:         ip,
-				Port:       port,
-				DataCenter: dataCenter,
-				Rack:       rack,
+				Ip:              ip,
+				Port:            port,
+				DataCenter:      dataCenter,
+				Rack:            rack,
+				LicenseInstance: license.Instance,
 				DeletedEcShards: []*master_pb.VolumeEcShardInformationMessage{
 					&ecShardMessage,
 				},
@@ -248,34 +267,36 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 				erasure_coding.ShardBits(ecShardMessage.EcIndexBits).ShardIds())
 			if err = stream.Send(deltaBeat); err != nil {
 				glog.V(0).Infof("Volume Server Failed to update to master %s: %v", masterAddress, err)
-				return "", err
+				return handleSendErr(err)
 			}
 		case <-volumeTickChan.C:
 			glog.V(4).Infof("volume server %s:%d heartbeat", vs.store.Ip, vs.store.Port)
 			vs.store.MaybeAdjustVolumeMax()
 			if err = stream.Send(vs.collectHeartbeat()); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
-				return "", err
+				return handleSendErr(err)
 			}
 		case <-ecShardTickChan.C:
 			glog.V(4).Infof("volume server %s:%d ec heartbeat", vs.store.Ip, vs.store.Port)
 			if err = stream.Send(vs.store.CollectErasureCodingHeartbeat()); err != nil {
 				glog.V(0).Infof("Volume Server Failed to talk with master %s: %v", masterAddress, err)
-				return "", err
+				return handleSendErr(err)
 			}
 		case err = <-doneChan:
+			vs.maybeLicenseReject(masterAddress, err)
 			return
 		case <-vs.stopChan:
 			var volumeMessages []*master_pb.VolumeInformationMessage
 			emptyBeat := &master_pb.Heartbeat{
-				Ip:           ip,
-				Port:         port,
-				PublicUrl:    vs.store.PublicUrl,
-				MaxFileKey:   uint64(0),
-				DataCenter:   dataCenter,
-				Rack:         rack,
-				Volumes:      volumeMessages,
-				HasNoVolumes: len(volumeMessages) == 0,
+				Ip:              ip,
+				Port:            port,
+				PublicUrl:       vs.store.PublicUrl,
+				MaxFileKey:      uint64(0),
+				DataCenter:      dataCenter,
+				Rack:            rack,
+				LicenseInstance: license.Instance,
+				Volumes:         volumeMessages,
+				HasNoVolumes:    len(volumeMessages) == 0,
 			}
 			glog.V(1).Infof("volume server %s:%d stops and deletes all volumes", vs.store.Ip, vs.store.Port)
 			if err = stream.Send(emptyBeat); err != nil {
@@ -283,6 +304,17 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 				return "", err
 			}
 			return
+		}
+	}
+}
+
+func (vs *VolumeServer) maybeLicenseReject(master pb.ServerAddress, err error) {
+	if err == nil || vs.license == nil {
+		return
+	}
+	if st, ok := status.FromError(err); ok && st.Code() == codes.PermissionDenied && strings.HasPrefix(st.Message(), "license:") {
+		if vs.license.Reject() {
+			glog.Errorf("license: master %s refused this volume server: %s; reads are denied until it registers", master, strings.TrimPrefix(st.Message(), "license: "))
 		}
 	}
 }

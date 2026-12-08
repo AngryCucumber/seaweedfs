@@ -153,6 +153,16 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		if err := fs.licenseMergeHiddenContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, req.Entry); err != nil {
 			return nil, err
 		}
+	} else if !req.OExcl && !fs.licenseAllowRead() && len(req.Entry.Content) == 0 && len(req.Entry.GetChunks()) == 0 && filer.FileSize(req.Entry) > 0 {
+		// While reads are denied, older clients (such as earlier weed mount doFlush)
+		// drop content_hidden and overwrite entries via CreateEntry. Preserve stored
+		// inline bytes for metadata-only flushes without affecting valid-license
+		// ftruncate(0)+ftruncate(N) sparse flushes (plan 8.24 N4).
+		if existing, findErr := fs.filer.FindEntry(ctx, util.NewFullPath(req.Directory, req.Entry.Name)); findErr == nil {
+			if licenseKeepsStoredContentWithMode(existing, req.Entry, false) {
+				req.Entry.Content = existing.Content
+			}
+		}
 	}
 
 	chunks, garbage, err2 := fs.cleanupChunks(util.Join(req.Directory, req.Entry.Name), nil, req.Entry)
@@ -194,7 +204,7 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		if err := fs.licenseMergeHiddenContent(ctx, util.FullPath(fullpath), entry, req.Entry); err != nil {
 			return nil, err
 		}
-	} else if licenseKeepsStoredContent(entry, req.Entry) {
+	} else if licenseKeepsStoredContentWithMode(entry, req.Entry, fs.licenseAllowRead()) {
 		req.Entry.Content = entry.Content
 	}
 

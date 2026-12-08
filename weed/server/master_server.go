@@ -83,6 +83,8 @@ type MasterServer struct {
 	License *license.Manager
 	// licensePeers admits the master-to-master license RPCs.
 	licensePeers *licensePeerGuard
+	stopCh       chan struct{}
+	stopOnce     sync.Once
 }
 
 func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.ServerAddress) *MasterServer {
@@ -126,6 +128,7 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 		MasterClient:            wdclient.NewMasterClient(grpcDialOption, "", cluster.MasterType, option.Master, "", "", *pb.NewServiceDiscoveryFromMap(peers)),
 		adminLocks:              NewAdminLocks(),
 		Cluster:                 cluster.NewCluster(),
+		stopCh:                  make(chan struct{}),
 	}
 
 	ms.MasterClient.SetOnPeerUpdateFn(ms.OnPeerUpdate)
@@ -140,8 +143,9 @@ func NewMasterServer(r *mux.Router, option *MasterOption, peers map[string]pb.Se
 
 	ms.licensePeers = newLicensePeerGuard(option.Master, peers, v.GetString("master.license.peer_ips"))
 	ms.License = newLicenseManager(ms)
-	go ms.License.Run(nil)
-	go ms.licenseMetricsLoop()
+	stats.RegisterMasterLicenseMetrics()
+	go ms.License.Run(ms.stopCh)
+	go ms.licenseMetricsLoop(ms.stopCh)
 
 	ms.guard = security.NewGuard(append(ms.option.WhiteList, whiteList...), signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec)
 
@@ -417,6 +421,11 @@ func (ms *MasterServer) OnPeerUpdate(update *master_pb.ClusterNodeUpdate, startF
 }
 
 func (ms *MasterServer) Shutdown() {
+	ms.stopOnce.Do(func() {
+		if ms.stopCh != nil {
+			close(ms.stopCh)
+		}
+	})
 	if ms.Topo == nil || ms.Topo.HashicorpRaft == nil {
 		return
 	}

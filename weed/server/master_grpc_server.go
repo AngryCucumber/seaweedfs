@@ -191,7 +191,7 @@ func (ms *MasterServer) SendHeartbeat(stream master_pb.Seaweed_SendHeartbeatServ
 			licenseSent = licenseUpdate.StateVersion
 			stats.MasterReceivedHeartbeatCounter.WithLabelValues("dataNode").Inc()
 			dn.Counter++
-		} else if ms.License.StateVersion() != licenseSent {
+		} else if !ms.License.Reconciling() && ms.License.StateVersion() != licenseSent {
 			// The volume server compares Preallocate on every response, so
 			// license updates repeat the current volume options.
 			licenseUpdate := ms.License.Update(true)
@@ -312,20 +312,22 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 	}
 
 	clientAddress := req.ClientAddress
-	// Ensure that the clientAddress is unique.
-	if clientAddress == "" {
-		clientAddress = uuid.New().String()
-	}
-	peerAddress := pb.ServerAddress(clientAddress)
-
 	// Filers register under the node quota (plan 3.4); other clients do
-	// not count.
+	// not count. Reject empty filer addresses instead of allocating a fresh
+	// random UUID on every reconnect (which would burn grace slots).
 	if req.ClientType == cluster.FilerType {
+		if clientAddress == "" {
+			return status.Error(codes.InvalidArgument, "license: filer client_address is required")
+		}
 		if err := ms.License.AdmitNode(license.NodeFiler, clientAddress, req.LicenseInstance); err != nil {
 			return licenseGrpcError(err)
 		}
 		defer ms.License.DisconnectNode(license.NodeFiler, clientAddress)
+	} else if clientAddress == "" {
+		// Ensure that the clientAddress is unique.
+		clientAddress = uuid.New().String()
 	}
+	peerAddress := pb.ServerAddress(clientAddress)
 
 	// buffer by 1 so we don't end up getting stuck writing to stopChan forever
 	stopChan := make(chan bool, 1)
@@ -399,7 +401,7 @@ func (ms *MasterServer) KeepConnected(stream master_pb.Seaweed_KeepConnectedServ
 			}
 			// Sent on this stream, not through broadcastToClients, which
 			// drops messages when a client queue is full.
-			if ms.License.StateVersion() != licenseSent {
+			if !ms.License.Reconciling() && ms.License.StateVersion() != licenseSent {
 				licenseUpdate := ms.License.Update(withKey)
 				if err := stream.Send(&master_pb.KeepConnectedResponse{License: licenseUpdateToPb(licenseUpdate)}); err != nil {
 					glog.V(0).Infof("=> client %v: send license state_version %d: %v", clientName, licenseUpdate.StateVersion, err)

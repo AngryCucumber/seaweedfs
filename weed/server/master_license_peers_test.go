@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -115,5 +116,62 @@ func TestLicensePeerGuardResolveFailure(t *testing.T) {
 	}
 	if r := g.resolved["master-1"]; time.Since(r.at) > time.Minute || len(r.ips) != 1 {
 		t.Fatalf("failed lookup did not keep the old addresses with a fresh time: %+v", r)
+	}
+}
+
+func TestLicensePeerGuardConcurrentSingleflight(t *testing.T) {
+	orig := licensePeerLookupIP
+	defer func() { licensePeerLookupIP = orig }()
+
+	var lookups atomic.Int32
+	licensePeerLookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		lookups.Add(1)
+		time.Sleep(80 * time.Millisecond)
+		return []net.IP{net.ParseIP("10.0.0.7")}, nil
+	}
+
+	g := newLicensePeerGuard("master-sf:9333", nil, "")
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	var allowed atomic.Int32
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			if g.allows(context.Background(), net.ParseIP("10.0.0.7"), []string{"master-sf"}) {
+				allowed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if allowed.Load() != workers {
+		t.Fatalf("allowed %d/%d callers", allowed.Load(), workers)
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced DNS lookup across %d concurrent callers, got %d", workers, got)
+	}
+}
+
+func TestLicensePeerGuardParallelSlowHosts(t *testing.T) {
+	orig := licensePeerLookupIP
+	defer func() { licensePeerLookupIP = orig }()
+
+	licensePeerLookupIP = func(_ context.Context, host string) ([]net.IP, error) {
+		time.Sleep(180 * time.Millisecond)
+		if host == "slow-3" {
+			return []net.IP{net.ParseIP("10.0.0.33")}, nil
+		}
+		return nil, errors.New("dns timeout")
+	}
+
+	g := newLicensePeerGuard("slow-1:9333", nil, "")
+	start := time.Now()
+	if !g.allows(context.Background(), net.ParseIP("10.0.0.33"), []string{"slow-1", "slow-2", "slow-3"}) {
+		t.Fatal("expected slow-3 to match caller IP")
+	}
+	elapsed := time.Since(start)
+	// Sequential would take 3 * 180ms = 540ms; hedged parallel should finish in ~50ms + 180ms = ~230ms.
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("slow host lookups were not parallelized: elapsed %v (want < 400ms)", elapsed)
 	}
 }

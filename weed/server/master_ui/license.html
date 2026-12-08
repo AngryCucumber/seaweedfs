@@ -117,7 +117,7 @@ function licenseSend(action, certificate, done) {
             text = changes + '\n' + text;
         }
         if (body && body.error === 'NOT_LEADER' && body.leader) {
-            text = 'This master is not the leader; import on http://' + body.leader + '/\n\n' + text;
+            text = 'This master is not the leader; import on ' + window.location.protocol + '//' + body.leader + '/\n\n' + text;
         }
         licenseShow(text);
         if (action === 'import' && req.status === 200) {
@@ -147,6 +147,7 @@ function licenseSubmit(action) {
     if (file) {
         var reader = new FileReader();
         reader.onload = function () { run(reader.result); };
+        reader.onerror = function () { licenseShow('failed to read certificate file'); };
         reader.readAsText(file);
         return;
     }

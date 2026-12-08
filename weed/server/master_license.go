@@ -3,11 +3,17 @@ package weed_server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	hashicorpRaft "github.com/hashicorp/raft"
+	"github.com/seaweedfs/raft"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -32,7 +38,18 @@ type masterRaft struct {
 	ms *MasterServer
 }
 
-func (r masterRaft) IsLeader() bool { return r.ms.Topo.IsLeader() }
+func (r masterRaft) IsLeader() bool {
+	t := r.ms.Topo
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	switch {
+	case t.RaftServer != nil:
+		return t.RaftServer.State() == raft.Leader
+	case t.HashicorpRaft != nil:
+		return t.HashicorpRaft.State() == hashicorpRaft.Leader
+	}
+	return false
+}
 
 func (r masterRaft) Leader() string {
 	t := r.ms.Topo
@@ -61,6 +78,32 @@ func (r masterRaft) Term() uint64 {
 	return 0
 }
 
+func safeMasterGrpcAddress(addr string) (string, error) {
+	if addr == "" {
+		return "", errors.New("empty master address")
+	}
+	if i := strings.LastIndex(addr, ":"); i > 0 && i+1 < len(addr) {
+		ports := addr[i+1:]
+		if dot := strings.LastIndex(ports, "."); dot >= 0 {
+			host := strings.TrimPrefix(strings.TrimSuffix(addr[:i], "]"), "[")
+			grpcPort := ports[dot+1:]
+			if _, err := strconv.ParseUint(grpcPort, 10, 16); err != nil {
+				return "", fmt.Errorf("invalid grpc port in %q: %w", addr, err)
+			}
+			return net.JoinHostPort(host, grpcPort), nil
+		}
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("invalid master address %q: %w", addr, err)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return "", fmt.Errorf("invalid port in %q: %w", addr, err)
+	}
+	return util.JoinHostPort(host, int(port)+10000), nil
+}
+
 func (r masterRaft) Membership() (license.Membership, error) {
 	t := r.ms.Topo
 	t.RaftServerAccessLock.RLock()
@@ -69,20 +112,36 @@ func (r masterRaft) Membership() (license.Membership, error) {
 	switch {
 	case t.RaftServer != nil:
 		// goraft has no nonvoters.
-		m.Voters = append(m.Voters, t.RaftServer.Name())
+		m.Addresses = make(map[string]string)
+		selfName := t.RaftServer.Name()
+		m.Voters = append(m.Voters, selfName)
+		if gaddr, err := safeMasterGrpcAddress(selfName); err == nil {
+			m.Addresses[selfName] = gaddr
+		}
 		for name := range t.RaftServer.Peers() {
 			m.Voters = append(m.Voters, name)
+			if gaddr, err := safeMasterGrpcAddress(name); err == nil {
+				m.Addresses[name] = gaddr
+			}
 		}
 	case t.HashicorpRaft != nil:
 		f := t.HashicorpRaft.GetConfiguration()
 		if err := f.Error(); err != nil {
 			return m, err
 		}
-		for _, s := range f.Configuration().Servers {
+		servers := f.Configuration().Servers
+		m.Addresses = make(map[string]string, len(servers))
+		for _, s := range servers {
+			id := string(s.ID)
 			if s.Suffrage == hashicorpRaft.Voter {
-				m.Voters = append(m.Voters, string(s.ID))
+				m.Voters = append(m.Voters, id)
 			} else {
-				m.Nonvoters = append(m.Nonvoters, string(s.ID))
+				m.Nonvoters = append(m.Nonvoters, id)
+			}
+			if addr := string(s.Address); addr != "" {
+				m.Addresses[id] = addr
+			} else if gaddr, err := safeMasterGrpcAddress(id); err == nil {
+				m.Addresses[id] = gaddr
 			}
 		}
 	default:
@@ -133,7 +192,19 @@ type masterPeers struct {
 }
 
 func (p masterPeers) call(peer string, fn func(client master_pb.SeaweedClient) error) error {
-	return pb.WithMasterClient(false, pb.ServerAddress(peer), p.ms.grpcDialOption, false, fn)
+	grpcAddr := peer
+	if _, _, err := net.SplitHostPort(grpcAddr); err != nil {
+		// Fallback for callers passing a SeaweedFS ServerAddress ("host:http.grpc")
+		// without terminating the process via pb.ServerToGrpcAddress's glog.Fatalf.
+		var convErr error
+		grpcAddr, convErr = safeMasterGrpcAddress(peer)
+		if convErr != nil {
+			return convErr
+		}
+	}
+	return pb.WithGrpcClient(false, 0, func(conn *grpc.ClientConn) error {
+		return fn(master_pb.NewSeaweedClient(conn))
+	}, grpcAddr, false, p.ms.grpcDialOption)
 }
 
 func (p masterPeers) GetLicense(ctx context.Context, peer string) (st license.State, err error) {
@@ -312,16 +383,23 @@ var licenseMetricReasons = []license.Reason{
 	license.ReasonFeatureMissing, license.ReasonClockSuspect, license.ReasonReconciling,
 }
 
-// licenseMetricsLoop exports the license status of this master.
-func (ms *MasterServer) licenseMetricsLoop() {
+// licenseMetricsLoop exports the license status of this master until stop closes.
+func (ms *MasterServer) licenseMetricsLoop(stop <-chan struct{}) {
+	ms.updateLicenseMetrics()
+	ticker := time.NewTicker(licenseMetricsInterval)
+	defer ticker.Stop()
 	for {
-		ms.updateLicenseMetrics()
-		time.Sleep(licenseMetricsInterval)
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			ms.updateLicenseMetrics()
+		}
 	}
 }
 
 func (ms *MasterServer) updateLicenseMetrics() {
-	s := ms.License.Status()
+	s := ms.License.Metrics()
 	for _, r := range licenseMetricReasons {
 		v := 0.0
 		if r == s.Status {
@@ -330,9 +408,16 @@ func (ms *MasterServer) updateLicenseMetrics() {
 		stats.LicenseStateGauge.WithLabelValues(string(r)).Set(v)
 	}
 	stats.LicenseExpiresAtGauge.Set(float64(s.ExpiresAt))
-	for t, c := range s.Nodes {
-		stats.LicenseNodesOnlineGauge.WithLabelValues(t).Set(float64(c.Online))
-		stats.LicenseNodesGraceGauge.WithLabelValues(t).Set(float64(c.Grace))
-		stats.LicenseNodesLimitGauge.WithLabelValues(t).Set(float64(c.Limit))
+	for _, nc := range [3]struct {
+		t string
+		c license.NodeCount
+	}{
+		{string(license.NodeMaster), s.Masters},
+		{string(license.NodeVolumeServer), s.Volumes},
+		{string(license.NodeFiler), s.Filers},
+	} {
+		stats.LicenseNodesOnlineGauge.WithLabelValues(nc.t).Set(float64(nc.c.Online))
+		stats.LicenseNodesGraceGauge.WithLabelValues(nc.t).Set(float64(nc.c.Grace))
+		stats.LicenseNodesLimitGauge.WithLabelValues(nc.t).Set(float64(nc.c.Limit))
 	}
 }
