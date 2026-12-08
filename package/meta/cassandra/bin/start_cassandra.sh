@@ -26,14 +26,22 @@ for arg in "$@"; do
 	esac
 done
 
+if [ "$(id -u)" = 0 ]; then
+	cass_err "禁止以 root 身份运行 Cassandra，请切换到专用非特权用户"
+	exit 1
+fi
+
 cass_read_conf || exit 1
+cass_lock || exit 1
+trap 'cass_unlock' EXIT
+
 if pid=$(cass_pid_from_file); then
 	if cass_alive "$pid" && cass_is_ours "$pid"; then
-		cass_err "已在运行（pid $pid），拒绝重复启动"
+		cass_err "已在运行（pid ${pid}），拒绝重复启动"
 		exit 1
 	fi
 	cass_log "清理残留的 pid 文件（pid $pid 已不在运行或不是 Cassandra）"
-	rm -f "$PID_FILE"
+	cass_rm_pid_if "$pid"
 elif [ -e "$PID_FILE" ]; then
 	rm -f "$PID_FILE"
 fi
@@ -48,7 +56,7 @@ export CASSANDRA_LOG_DIR=$LOG_DIR
 if [ "$JMX_EXPORTER_PORT" != 0 ]; then
 	agent=$CASSANDRA_HOME/lib/jmx_prometheus_javaagent.jar
 	if [ ! -f "$agent" ]; then
-		cass_err "找不到 JMX exporter $agent（不需要时把 jmx_exporter_port 设为 0）"
+		cass_err "找不到 JMX exporter ${agent}（不需要时把 jmx_exporter_port 设为 0）"
 		exit 1
 	fi
 	export JVM_EXTRA_OPTS="${JVM_EXTRA_OPTS:+$JVM_EXTRA_OPTS }-javaagent:$agent=$JMX_EXPORTER_PORT:$CASSANDRA_CONF/jmx-exporter.yaml"
@@ -56,7 +64,9 @@ fi
 cd "$CASSANDRA_HOME" || exit 1
 
 if [ "$daemon" = 0 ]; then
-	echo $$ >"$PID_FILE"
+	cass_write_pid $$ || exit 1
+	cass_unlock
+	trap - EXIT
 	exec "$CASSANDRA_HOME/bin/cassandra" -f -p "$PID_FILE"
 fi
 
@@ -70,11 +80,11 @@ else
 fi
 status=$?
 sleep "${START_CHECK_SECONDS:-5}"
-pid=$(cass_pid_from_file)
-if [ "$status" != 0 ] || [ -z "$pid" ] || ! cass_alive "$pid"; then
-	rm -f "$PID_FILE"
+pid=$(cass_pid_from_file || true)
+if [ "$status" != 0 ] || [ -z "$pid" ] || ! cass_alive "$pid" || ! cass_is_ours "$pid"; then
+	[ -n "$pid" ] && cass_rm_pid_if "$pid" || rm -f "$PID_FILE"
 	cass_err "启动失败或启动后立即退出，$out 末尾："
 	tail -n 20 "$out" >&2
 	exit 1
 fi
-cass_log "已启动（pid $pid），输出写入 $out，日志在 $LOG_DIR"
+cass_log "已启动（pid ${pid}），输出写入 ${out}，日志在 $LOG_DIR"

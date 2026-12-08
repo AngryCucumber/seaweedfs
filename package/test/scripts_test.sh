@@ -144,7 +144,7 @@ fi
 out=$("$PKG/master/bin/start_master.sh" --daemon 2>&1)
 status=$?
 expect "pid 存活时拒绝重复启动（返回 1）" '[ "$status" = 1 ]'
-expect "拒绝时提示已在运行" 'grep -q "已在运行（pid $pid）" <<<"$out"'
+expect "拒绝时提示已在运行" 'grep -q "已在运行（pid ${pid}）" <<<"$out"'
 expect "拒绝后 pid 文件不变" '[ "$(cat "$PKG/master/bin/master.pid")" = "$pid" ]'
 
 # ---- 3. 停止与幂等 ----
@@ -328,10 +328,10 @@ if [ -n "${REAL_WEED:-}" ]; then
 	expect "真实 weed master 后台启动" '[ "$status" = 0 ] && alive "$pid"'
 	LEFTOVER+=("$pid")
 	for _ in $(seq 1 50); do
-		curl -sf "http://127.0.0.1:$port/cluster/status" >/dev/null 2>&1 && break
+		curl --noproxy 127.0.0.1 -sf "http://127.0.0.1:$port/cluster/status" >/dev/null 2>&1 && break
 		sleep 0.2
 	done
-	expect "master 端口可访问" 'curl -sf "http://127.0.0.1:$port/cluster/status" -o /dev/null'
+	expect "master 端口可访问" 'curl --noproxy 127.0.0.1 -sf "http://127.0.0.1:$port/cluster/status" -o /dev/null'
 	"$PKG/master/bin/stop_master.sh" >"$T/real-stop.out" 2>&1
 	status=$?
 	expect "stop_master.sh 用 SIGTERM 停下真实 weed" '[ "$status" = 0 ] && ! alive "$pid"'
@@ -341,5 +341,5 @@ else
 fi
 
 echo
-echo "通过 $PASSED，失败 $FAILED"
+echo "通过 ${PASSED}，失败 ${FAILED}"
 [ "$FAILED" = 0 ]

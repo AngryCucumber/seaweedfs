@@ -1,12 +1,13 @@
 package cassandra
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/gocql/gocql"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // A store keeps the layout discovered at initialization. Changing the table's
@@ -73,7 +74,17 @@ func detectFileMetaLayout(table *gocql.TableMetadata) (fileMetaLayout, error) {
 
 func (layout fileMetaLayout) partitionValue(directory string) string {
 	if layout.partitionColumn == "dirhash" {
-		return util.Md5String([]byte(directory))
+		var sum [md5.Size]byte
+		if len(directory) <= 256 {
+			var stack [256]byte
+			n := copy(stack[:], directory)
+			sum = md5.Sum(stack[:n])
+		} else {
+			sum = md5.Sum([]byte(directory))
+		}
+		var dst [md5.Size * 2]byte
+		hex.Encode(dst[:], sum[:])
+		return string(dst[:])
 	}
 	return directory
 }
@@ -108,6 +119,19 @@ func prefixUpperBound(prefix string) (bound string, ok bool) {
 	if prefix == "" || !utf8.ValidString(prefix) {
 		return "", false
 	}
+	// Fast path for the common case where the last byte is printable/ASCII < 0x7f.
+	if last := prefix[len(prefix)-1]; last < 0x7f {
+		var stack [64]byte
+		var buf []byte
+		if len(prefix) <= len(stack) {
+			buf = stack[:len(prefix)]
+		} else {
+			buf = make([]byte, len(prefix))
+		}
+		copy(buf, prefix)
+		buf[len(buf)-1] = last + 1
+		return string(buf), true
+	}
 	for prefix != "" {
 		last, size := utf8.DecodeLastRuneInString(prefix)
 		prefix = prefix[:len(prefix)-size]
@@ -118,7 +142,12 @@ func prefixUpperBound(prefix string) (bound string, ok bool) {
 		if next == 0xD800 { // surrogates cannot be encoded in UTF-8
 			next = 0xE000
 		}
-		return prefix + string(next), true
+		var enc [utf8.UTFMax]byte
+		n := utf8.EncodeRune(enc[:], next)
+		buf := make([]byte, len(prefix)+n)
+		copy(buf, prefix)
+		copy(buf[len(prefix):], enc[:n])
+		return string(buf), true
 	}
 	return "", false
 }

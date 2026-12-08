@@ -99,8 +99,28 @@ func trustBase64(args []string) error {
 	if !trust.IsTest() {
 		return fmt.Errorf("%s: empty trust manifest", args[0])
 	}
+	if err := requireLicenseKey(manifest); err != nil {
+		return fmt.Errorf("%s: %v", args[0], err)
+	}
 	fmt.Println(base64.RawURLEncoding.EncodeToString(manifest))
 	return nil
+}
+
+func requireLicenseKey(manifest []byte) error {
+	var parsed struct {
+		Keys []struct {
+			Purpose string `json:"purpose"`
+		} `json:"keys"`
+	}
+	if err := json.Unmarshal(manifest, &parsed); err != nil {
+		return fmt.Errorf("invalid trust manifest JSON: %w", err)
+	}
+	for _, k := range parsed.Keys {
+		if k.Purpose == "" || k.Purpose == "license" {
+			return nil
+		}
+	}
+	return fmt.Errorf("trust manifest must contain at least one license signing key")
 }
 
 func packageJSON(args []string) error {
@@ -136,6 +156,12 @@ func packageJSON(args []string) error {
 	case *trustB64 != "":
 		info.Trust, info.TrustEncoding = *trustB64, trustLdflagsBase64URL
 	case production != "":
+		if _, err := license.NewTrustStore([]byte(production), nil); err != nil {
+			return fmt.Errorf("invalid production trust manifest: %w", err)
+		}
+		if err := requireLicenseKey([]byte(production)); err != nil {
+			return fmt.Errorf("invalid production trust manifest: %w", err)
+		}
 		info.Trust, info.TrustEncoding = production, trustEmbeddedJSON
 	default:
 		return fmt.Errorf("the production trust manifest in weed/license/trust.go is empty; pass a test trust root (TRUST=)")

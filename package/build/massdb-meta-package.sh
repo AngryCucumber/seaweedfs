@@ -39,11 +39,11 @@ top=$(tar -tzf "$CASSANDRA_TARBALL" | head -n 1 || true)
 top=${top%%/*}
 case $top in
 apache-cassandra-5.0.[0-9]*) cassandra_version=${top#apache-cassandra-} ;;
-*) die "$CASSANDRA_TARBALL 不是 Apache Cassandra 5.0.x 二进制包（顶层目录 $top）" ;;
+*) die "$CASSANDRA_TARBALL 不是 Apache Cassandra 5.0.x 二进制包（顶层目录 ${top}）" ;;
 esac
-case $cassandra_version in
-*[!0-9.]*) die "无法识别的 Cassandra 版本 $cassandra_version" ;;
-esac
+if ! [[ $cassandra_version =~ ^5\.0\.[0-9]+$ ]]; then
+	die "无法识别的 Cassandra 版本 $cassandra_version"
+fi
 
 jar_name=$(basename "$JMX_EXPORTER_JAR")
 case $jar_name in
@@ -53,6 +53,9 @@ jmx_prometheus_javaagent-*.jar)
 	;;
 *) die "JMX_EXPORTER_JAR 文件名应为 jmx_prometheus_javaagent-<版本>.jar" ;;
 esac
+if ! [[ $jmx_version =~ ^[0-9A-Za-z._-]+$ ]]; then
+	die "无法识别的 JMX exporter 版本 $jmx_version"
+fi
 
 if tar --version 2>/dev/null | grep -q 'GNU tar'; then
 	tar_owner=(--owner=0 --group=0 --numeric-owner)
@@ -60,11 +63,13 @@ else
 	tar_owner=(--uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata)
 fi
 
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/massdb-meta-package.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 name=massdb-oss-meta-$cassandra_version
-stage=$OUT/stage/$name
-rm -rf "$stage" "$OUT/$name.tar.gz" "$OUT/$name.tar.gz.sha256"
+stage=$WORK/stage/$name
 mkdir -p "$stage"
 echo "massdb-meta-package: 构建 $name"
 tar -xzf "$CASSANDRA_TARBALL" -C "$stage"
@@ -99,8 +104,10 @@ cat >"$stage/package.json" <<EOF
 }
 EOF
 
-COPYFILE_DISABLE=1 tar "${tar_owner[@]}" -C "$OUT/stage" -czf "$OUT/$name.tar.gz" "$name"
-(cd "$OUT" && sha256 "$name.tar.gz" >"$name.tar.gz.sha256")
-rm -rf "$stage"
-rmdir "$OUT/stage" 2>/dev/null || true
+tmp_tar=$WORK/$name.tar.gz
+tmp_sha=$WORK/$name.tar.gz.sha256
+COPYFILE_DISABLE=1 tar "${tar_owner[@]}" -C "$WORK/stage" -czf "$tmp_tar" "$name"
+(cd "$WORK" && sha256 "$name.tar.gz" >"$tmp_sha")
+mv -f "$tmp_tar" "$OUT/$name.tar.gz"
+mv -f "$tmp_sha" "$OUT/$name.tar.gz.sha256"
 echo "massdb-meta-package: $OUT/$name.tar.gz"

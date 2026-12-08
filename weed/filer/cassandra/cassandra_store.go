@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/gocql/gocql"
@@ -189,6 +190,16 @@ func (store *CassandraStore) DeleteFolderChildren(ctx context.Context, fullpath 
 	return nil
 }
 
+func clampCqlLimit(limit int64) int32 {
+	if limit <= 0 {
+		return 0
+	}
+	if limit > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(limit)
+}
+
 // ListDirectoryPrefixedEntries reads only the names with the prefix, as one
 // range of the directory's partition, instead of the filer store wrapper
 // reading the directory from startFileName and filtering in memory.
@@ -196,6 +207,9 @@ func (store *CassandraStore) ListDirectoryPrefixedEntries(ctx context.Context, d
 
 	if _, ok := store.isSuperLargeDirectory(string(dirPath)); ok {
 		return // nil, filer.ErrUnsupportedSuperLargeDirectoryListing
+	}
+	if limit <= 0 {
+		return lastFileName, nil
 	}
 	if prefix == "" {
 		return store.ListDirectoryEntries(ctx, dirPath, startFileName, includeStartFile, limit, eachEntryFunc)
@@ -206,11 +220,11 @@ func (store *CassandraStore) ListDirectoryPrefixedEntries(ctx context.Context, d
 		// the wrapper falls back to listing and filtering
 		return lastFileName, filer.ErrUnsupportedListDirectoryPrefixed
 	}
-	if lower >= upper || limit <= 0 {
+	if lower >= upper {
 		return lastFileName, nil
 	}
 
-	query := store.session.Query(cqlStr, store.layout.partitionValue(string(dirPath)), lower, upper, limit)
+	query := store.session.Query(cqlStr, store.layout.partitionValue(string(dirPath)), lower, upper, clampCqlLimit(limit))
 	return store.listEntries(ctx, dirPath, query, eachEntryFunc)
 }
 
@@ -219,13 +233,16 @@ func (store *CassandraStore) ListDirectoryEntries(ctx context.Context, dirPath u
 	if _, ok := store.isSuperLargeDirectory(string(dirPath)); ok {
 		return // nil, filer.ErrUnsupportedSuperLargeDirectoryListing
 	}
+	if limit <= 0 {
+		return lastFileName, nil
+	}
 
 	cqlStr := store.layout.listExclusive
 	if includeStartFile {
 		cqlStr = store.layout.listInclusive
 	}
 
-	query := store.session.Query(cqlStr, store.layout.partitionValue(string(dirPath)), startFileName, limit+1)
+	query := store.session.Query(cqlStr, store.layout.partitionValue(string(dirPath)), startFileName, clampCqlLimit(limit))
 	return store.listEntries(ctx, dirPath, query, eachEntryFunc)
 }
 

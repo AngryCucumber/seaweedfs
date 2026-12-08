@@ -51,7 +51,11 @@ cass_read_conf() {
 				return 1
 				;;
 			esac
-			JMX_EXPORTER_PORT=$value
+			if [ "$((10#$value))" -gt 65535 ]; then
+				cass_err "$CONF 第 $n 行 jmx_exporter_port 超出端口范围 (0-65535): $value"
+				return 1
+			fi
+			JMX_EXPORTER_PORT=$((10#$value))
 			;;
 		*)
 			cass_err "$CONF 第 $n 行是未知的键: $key"
@@ -93,4 +97,47 @@ cass_pid_from_file() {
 	'' | *[!0-9]*) return 1 ;;
 	esac
 	printf '%s' "$pid"
+}
+
+cass_write_pid() {
+	local tmp="$PID_FILE.tmp.$$"
+	if echo "$1" >"$tmp" && mv -f "$tmp" "$PID_FILE"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+
+cass_rm_pid_if() {
+	local cur
+	cur=$(cass_pid_from_file 2>/dev/null) || return 0
+	[ "$cur" = "$1" ] && rm -f "$PID_FILE"
+}
+
+cass_lock() {
+	local lock_dir="$CASSANDRA_HOME/bin/.cassandra.lock" holder
+	if mkdir "$lock_dir" 2>/dev/null; then
+		echo "$$" >"$lock_dir/pid" 2>/dev/null || true
+		return 0
+	fi
+	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+	holder=$(cass_trim "$holder")
+	if [ -n "$holder" ] && ! cass_alive "$holder"; then
+		rm -rf "$lock_dir"
+		if mkdir "$lock_dir" 2>/dev/null; then
+			echo "$$" >"$lock_dir/pid" 2>/dev/null || true
+			return 0
+		fi
+	fi
+	cass_err "另一个启停操作正在进行（锁目录 ${lock_dir}）"
+	return 1
+}
+
+cass_unlock() {
+	local lock_dir="$CASSANDRA_HOME/bin/.cassandra.lock" holder
+	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+	holder=$(cass_trim "$holder")
+	if [ "$holder" = "$$" ] || [ -z "$holder" ]; then
+		rm -rf "$lock_dir"
+	fi
 }

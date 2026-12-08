@@ -1,6 +1,7 @@
 package cassandra
 
 import (
+	"math"
 	"math/rand"
 	"sort"
 	"strings"
@@ -178,6 +179,26 @@ func TestPrefixListQuery(t *testing.T) {
 		}
 		if _, _, _, ok := layout.prefixListQuery("", false, "\U0010ffff"); ok {
 			t.Errorf("%s: prefix without an upper bound must fall back", partition)
+		}
+	}
+}
+
+func TestClampCqlLimit(t *testing.T) {
+	cases := []struct {
+		in   int64
+		want int32
+	}{
+		{in: -5, want: 0},
+		{in: 0, want: 0},
+		{in: 1, want: 1},
+		{in: 100, want: 100},
+		{in: math.MaxInt32 - 1, want: math.MaxInt32 - 1},
+		{in: math.MaxInt32, want: math.MaxInt32},
+		{in: math.MaxInt64, want: math.MaxInt32},
+	}
+	for _, tc := range cases {
+		if got := clampCqlLimit(tc.in); got != tc.want {
+			t.Errorf("clampCqlLimit(%d) = %d, want %d", tc.in, got, tc.want)
 		}
 	}
 }

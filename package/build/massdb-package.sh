@@ -22,8 +22,27 @@ die() {
 	exit 1
 }
 
+# Pre-validate all target architectures before starting any build.
+for arch in $ARCHS; do
+	case $arch in
+	arm64 | amd64) ;;
+	*) die "不支持的 ARCH: ${arch}（arm64 或 amd64）" ;;
+	esac
+done
+
+# Canonicalize relative TRUST path before changing working directories.
+if [ -n "${TRUST:-}" ]; then
+	[ -f "$TRUST" ] || die "找不到信任清单 $TRUST"
+	TRUST=$(cd "$(dirname "$TRUST")" && pwd)/$(basename "$TRUST")
+fi
+
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/massdb-package.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+PKGINFO_BIN=$WORK/pkginfo
+(cd "$ROOT" && go build -o "$PKGINFO_BIN" ./package/tools/pkginfo)
 pkginfo() {
-	(cd "$ROOT" && go run ./package/tools/pkginfo "$@")
+	"$PKGINFO_BIN" "$@"
 }
 
 sha256() {
@@ -47,9 +66,13 @@ fi
 
 trust_b64=
 if [ -n "${TRUST:-}" ]; then
-	[ -f "$TRUST" ] || die "找不到信任清单 $TRUST"
 	trust_b64=$(pkginfo trust-b64 "$TRUST")
 fi
+
+# Validate trust root and package.json schema upfront before compiling weed.
+precheck_args=(-commit "$commit" -arch arm64)
+[ -n "$trust_b64" ] && precheck_args+=(-trust-b64 "$trust_b64")
+pkginfo package-json "${precheck_args[@]}" >/dev/null
 
 tags=
 suffix=
@@ -66,16 +89,21 @@ else
 	tar_owner=(--uid 0 --gid 0 --uname root --gname root --no-xattrs --no-mac-metadata)
 fi
 
+role_conf_files() {
+	case $1 in
+	master) echo "master.conf master.toml" ;;
+	volume) echo "volume.conf" ;;
+	filer) echo "filer.conf filer.toml" ;;
+	s3) echo "s3.conf" ;;
+	esac
+}
+
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 for arch in $ARCHS; do
-	case $arch in
-	arm64 | amd64) ;;
-	*) die "不支持的 ARCH: $arch（arm64 或 amd64）" ;;
-	esac
 	name=massdb-oss-$version-linux-$arch$suffix
-	stage=$OUT/stage/$name
-	rm -rf "$stage" "$OUT/$name.tar.gz" "$OUT/$name.tar.gz.sha256"
+	stage=$WORK/stage/$name
+	rm -rf "$stage"
 	mkdir -p "$stage/bin"
 
 	ldflags="-s -w -extldflags -static -X github.com/seaweedfs/seaweedfs/weed/util.COMMIT=$commit"
@@ -89,8 +117,8 @@ for arch in $ARCHS; do
 	for role in master volume filer s3; do
 		mkdir -p "$stage/$role/bin" "$stage/$role/conf"
 		install -m 755 "$ROOT/package/$role/bin/start_$role.sh" "$ROOT/package/$role/bin/stop_$role.sh" "$stage/$role/bin/"
-		for f in "$ROOT/package/$role/conf/"*; do
-			install -m 644 "$f" "$stage/$role/conf/"
+		for cf in $(role_conf_files "$role"); do
+			install -m 644 "$ROOT/package/$role/conf/$cf" "$stage/$role/conf/"
 		done
 	done
 
@@ -100,9 +128,12 @@ for arch in $ARCHS; do
 	pkginfo package-json "${args[@]}" >"$stage/package.json"
 	pkginfo check-binary "$stage/bin/weed" "$stage/package.json"
 
-	COPYFILE_DISABLE=1 tar "${tar_owner[@]}" -C "$OUT/stage" -czf "$OUT/$name.tar.gz" "$name"
-	(cd "$OUT" && sha256 "$name.tar.gz" >"$name.tar.gz.sha256")
+	tmp_tar=$WORK/$name.tar.gz
+	tmp_sha=$WORK/$name.tar.gz.sha256
+	COPYFILE_DISABLE=1 tar "${tar_owner[@]}" -C "$WORK/stage" -czf "$tmp_tar" "$name"
+	(cd "$WORK" && sha256 "$name.tar.gz" >"$tmp_sha")
+	mv -f "$tmp_tar" "$OUT/$name.tar.gz"
+	mv -f "$tmp_sha" "$OUT/$name.tar.gz.sha256"
 	rm -rf "$stage"
 	echo "massdb-package: $OUT/$name.tar.gz"
 done
-rmdir "$OUT/stage" 2>/dev/null || true

@@ -5,7 +5,7 @@
 # 标签 scope）；JVM 的堆与 GC 停顿（jvm_memory_*、jvm_gc_collection_seconds）由 exporter 自带。
 # 元数据关注项：
 #   待合并任务数          cassandra_compaction_pendingtasks
-#   每次读涉及的 SSTable 数 cassandra_table_sstablesperreadoperation_{mean,max,99thpercentile}{keyspace,table}
+#   每次读涉及的 SSTable 数 cassandra_table_sstablesperreadhistogram_{mean,max,99thpercentile}{keyspace,table}
 #   分区大小              cassandra_table_{max,mean}partitionsize{keyspace,table}
 #   每次读扫描的墓碑数      cassandra_table_tombstonescannedhistogram_{mean,max,99thpercentile}{keyspace,table}
 #   被丢弃的写入           cassandra_droppedmessage_dropped_count_total{scope="MUTATION"}
@@ -53,29 +53,31 @@ rules:
       scope: "$2"
 
   # 带 scope 的（ClientRequest 的 Read/Write、DroppedMessage 的 MUTATION 等）
-  - pattern: 'org.apache.cassandra.metrics<type=(\S+), scope=(\S+), name=(\S+)><>Value'
+  # 排除 Table / Keyspace / ColumnFamily 聚合 MBean（如 scope=all 或无 keyspace 的节点汇总），
+  # 避免与上面的表级规则产生同名无标签指标冲突或重复计数。
+  - pattern: 'org.apache.cassandra.metrics<type=((?!Table|Keyspace|ColumnFamily)\S+), scope=(\S+), name=(\S+)><>Value'
     name: cassandra_$1_$3
     type: GAUGE
     labels:
       scope: "$2"
-  - pattern: 'org.apache.cassandra.metrics<type=(\S+), scope=(\S+), name=(\S+)><>Count'
+  - pattern: 'org.apache.cassandra.metrics<type=((?!Table|Keyspace|ColumnFamily)\S+), scope=(\S+), name=(\S+)><>Count'
     name: cassandra_$1_$3_count
     type: COUNTER
     labels:
       scope: "$2"
-  - pattern: 'org.apache.cassandra.metrics<type=(\S+), scope=(\S+), name=(\S+)><>(Mean|Max|99thPercentile)'
+  - pattern: 'org.apache.cassandra.metrics<type=((?!Table|Keyspace|ColumnFamily)\S+), scope=(\S+), name=(\S+)><>(Mean|Max|99thPercentile)'
     name: cassandra_$1_$3_$4
     type: GAUGE
     labels:
       scope: "$2"
 
   # 只有 type 与 name 的（Compaction、CommitLog、Storage、MemtablePool 等）
-  - pattern: 'org.apache.cassandra.metrics<type=(\S+), name=(\S+)><>Value'
+  - pattern: 'org.apache.cassandra.metrics<type=((?!Table|Keyspace|ColumnFamily)\S+), name=(\S+)><>Value'
     name: cassandra_$1_$2
     type: GAUGE
-  - pattern: 'org.apache.cassandra.metrics<type=(\S+), name=(\S+)><>Count'
+  - pattern: 'org.apache.cassandra.metrics<type=((?!Table|Keyspace|ColumnFamily)\S+), name=(\S+)><>Count'
     name: cassandra_$1_$2_count
     type: COUNTER
-  - pattern: 'org.apache.cassandra.metrics<type=(\S+), name=(\S+)><>(Mean|Max|99thPercentile)'
+  - pattern: 'org.apache.cassandra.metrics<type=((?!Table|Keyspace|ColumnFamily)\S+), name=(\S+)><>(Mean|Max|99thPercentile)'
     name: cassandra_$1_$2_$3
     type: GAUGE

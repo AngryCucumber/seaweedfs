@@ -20,6 +20,7 @@ ROLE_BIN=$ROLE_HOME/bin
 ROLE_CONF_DIR=$ROLE_HOME/conf
 ROLE_CONF=$ROLE_CONF_DIR/$ROLE.conf
 PID_FILE=$ROLE_BIN/$ROLE.pid
+LOCK_DIR=$ROLE_BIN/.$ROLE.lock
 WEED=$MASSDB_OSS_HOME/bin/weed
 
 # weed 的全局参数（glog 与 -config_dir），必须写在子命令之前
@@ -114,7 +115,7 @@ massdb_oss_build_args() {
 		WEED_CONFIG_DIR=$ROLE_CONF_DIR
 		global+=("-config_dir=$WEED_CONFIG_DIR")
 	fi
-	WEED_ARGS=("${global[@]}" "$ROLE" "${role[@]}")
+	WEED_ARGS=(${global[@]+"${global[@]}"} "$ROLE" ${role[@]+"${role[@]}"})
 }
 
 # 检查 REQUIRED_DIRS 里的键已设置且目录存在（逗号分隔的多个目录逐个检查）。
@@ -124,13 +125,19 @@ massdb_oss_check_dirs() {
 	for key in $REQUIRED_DIRS; do
 		value=$(massdb_oss_conf_get "$key")
 		if [ -z "$value" ]; then
-			massdb_oss_err "$ROLE_CONF 必须设置 $key（持久数据目录）"
+			massdb_oss_err "$ROLE_CONF 必须设置 ${key}（持久数据目录）"
 			return 1
 		fi
+		case $value in
+		,* | *, | *,,*)
+			massdb_oss_err "$key 包含空目录项: $value"
+			return 1
+			;;
+		esac
 		IFS=, read -r -a dirs <<<"$value"
 		for dir in "${dirs[@]}"; do
 			if [ ! -d "$dir" ]; then
-				massdb_oss_err "$key 指向的目录不存在: $dir；脚本不自动创建数据目录，请先创建并确认已挂载"
+				massdb_oss_err "$key 指向的目录不存在: ${dir}；脚本不自动创建数据目录，请先创建并确认已挂载"
 				return 1
 			fi
 		done
@@ -163,21 +170,36 @@ massdb_oss_proc_args() {
 }
 
 # 进程是本角色的 weed：可执行文件名为 weed，第一个不以 - 开头的参数是本角色子命令。
-# 用于识别 pid 被别的进程复用的残留 pid 文件。
+# 用于识别 pid 被别的进程复用的残留 pid 文件。无 /proc 时先用 ps -o comm= 校验
+# 可执行文件名（兼容安装路径与参数里含空格的场景）。
 massdb_oss_is_ours() {
-	local word
-	massdb_oss_proc_args "$1" || return 1
-	case ${PROC_ARGS[0]} in
+	local word comm args rest
+	if [ -r "/proc/$1/cmdline" ]; then
+		massdb_oss_proc_args "$1" || return 1
+		case ${PROC_ARGS[0]} in
+		weed | */weed) ;;
+		*) return 1 ;;
+		esac
+		for word in "${PROC_ARGS[@]:1}"; do
+			case $word in
+			-*) continue ;;
+			esac
+			[ "$word" = "$ROLE" ]
+			return
+		done
+		return 1
+	fi
+	comm=$(ps -o comm= -p "$1" 2>/dev/null) || return 1
+	comm=$(massdb_oss_trim "$comm")
+	case $comm in
 	weed | */weed) ;;
 	*) return 1 ;;
 	esac
-	for word in "${PROC_ARGS[@]:1}"; do
-		case $word in
-		-*) continue ;;
-		esac
-		[ "$word" = "$ROLE" ]
-		return
-	done
+	args=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 1
+	rest=${args#"$comm"}
+	case " $rest " in
+	*" $ROLE "*) return 0 ;;
+	esac
 	return 1
 }
 
@@ -194,7 +216,46 @@ massdb_oss_pid_from_file() {
 }
 
 massdb_oss_write_pid() {
-	echo "$1" >"$PID_FILE.tmp" && mv -f "$PID_FILE.tmp" "$PID_FILE"
+	local tmp="$PID_FILE.tmp.$$"
+	if echo "$1" >"$tmp" && mv -f "$tmp" "$PID_FILE"; then
+		return 0
+	fi
+	rm -f "$tmp"
+	return 1
+}
+
+massdb_oss_rm_pid_if() {
+	local cur
+	cur=$(massdb_oss_pid_from_file 2>/dev/null) || return 0
+	[ "$cur" = "$1" ] && rm -f "$PID_FILE"
+}
+
+massdb_oss_lock() {
+	local holder
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		echo "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+		return 0
+	fi
+	holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+	holder=$(massdb_oss_trim "$holder")
+	if [ -n "$holder" ] && ! massdb_oss_alive "$holder"; then
+		rm -rf "$LOCK_DIR"
+		if mkdir "$LOCK_DIR" 2>/dev/null; then
+			echo "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+			return 0
+		fi
+	fi
+	massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}）"
+	return 1
+}
+
+massdb_oss_unlock() {
+	local holder
+	holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+	holder=$(massdb_oss_trim "$holder")
+	if [ "$holder" = "$$" ] || [ -z "$holder" ]; then
+		rm -rf "$LOCK_DIR"
+	fi
 }
 
 massdb_oss_start() {
@@ -204,7 +265,7 @@ massdb_oss_start() {
 		--daemon) daemon=1 ;;
 		-h | --help)
 			echo "用法: start_$ROLE.sh [--daemon]"
-			echo "  按 $ROLE_CONF 启动 weed $ROLE；--daemon 时后台运行，输出写 <logdir>/$ROLE.out"
+			echo "  按 $ROLE_CONF 启动 weed ${ROLE}；--daemon 时后台运行，输出写 <logdir>/$ROLE.out"
 			return 0
 			;;
 		*)
@@ -220,48 +281,62 @@ massdb_oss_start() {
 	cd "$ROLE_HOME" || return 1
 	massdb_oss_read_conf || return 1
 
+	massdb_oss_lock || return 1
+	trap 'massdb_oss_unlock' EXIT
+
 	if pid=$(massdb_oss_pid_from_file); then
 		if massdb_oss_alive "$pid" && massdb_oss_is_ours "$pid"; then
-			massdb_oss_err "已在运行（pid $pid），拒绝重复启动"
+			massdb_oss_err "已在运行（pid ${pid}），拒绝重复启动"
+			massdb_oss_unlock
 			return 1
 		fi
 		massdb_oss_log "清理残留的 pid 文件（pid $pid 已不在运行或不是本角色进程）"
-		rm -f "$PID_FILE"
+		massdb_oss_rm_pid_if "$pid"
 	elif [ -e "$PID_FILE" ]; then
 		massdb_oss_log "清理内容无效的 pid 文件"
 		rm -f "$PID_FILE"
 	fi
 
 	massdb_oss_build_args
-	massdb_oss_check_dirs || return 1
+	massdb_oss_check_dirs || { massdb_oss_unlock; return 1; }
 	if ! mkdir -p "$LOG_DIR"; then
 		massdb_oss_err "无法创建日志目录 $LOG_DIR"
+		massdb_oss_unlock
 		return 1
 	fi
 	export WEED_CONFIG_DIR
 
 	if [ "$daemon" = 0 ]; then
-		massdb_oss_write_pid $$ || return 1
+		massdb_oss_write_pid $$ || { massdb_oss_unlock; return 1; }
+		massdb_oss_unlock
+		trap - EXIT
 		exec "$WEED" "${WEED_ARGS[@]}"
 	fi
 
 	out=$LOG_DIR/$ROLE.out
-	echo "==== $(date '+%Y-%m-%d %H:%M:%S') start: $WEED ${WEED_ARGS[*]}" >>"$out" || return 1
+	echo "==== $(date '+%Y-%m-%d %H:%M:%S') start: $WEED ${WEED_ARGS[*]}" >>"$out" || { massdb_oss_unlock; return 1; }
 	if command -v setsid >/dev/null 2>&1; then
 		setsid nohup "$WEED" "${WEED_ARGS[@]}" >>"$out" 2>&1 </dev/null &
 	else
 		nohup "$WEED" "${WEED_ARGS[@]}" >>"$out" 2>&1 </dev/null &
 	fi
 	pid=$!
-	massdb_oss_write_pid "$pid" || return 1
-	sleep "${START_CHECK_SECONDS:-3}"
-	if ! massdb_oss_alive "$pid"; then
-		rm -f "$PID_FILE"
-		massdb_oss_err "启动后立即退出，$out 末尾："
-		tail -n 20 "$out" >&2
+	if ! massdb_oss_write_pid "$pid"; then
+		kill -TERM "$pid" 2>/dev/null || true
+		massdb_oss_unlock
 		return 1
 	fi
-	massdb_oss_log "已启动（pid $pid），输出写入 $out"
+	sleep "${START_CHECK_SECONDS:-3}"
+	if ! massdb_oss_alive "$pid"; then
+		massdb_oss_rm_pid_if "$pid"
+		massdb_oss_err "启动后立即退出，$out 末尾："
+		tail -n 20 "$out" >&2
+		massdb_oss_unlock
+		return 1
+	fi
+	massdb_oss_unlock
+	trap - EXIT
+	massdb_oss_log "已启动（pid ${pid}），输出写入 $out"
 }
 
 # 发 SIGTERM 并等待退出；超时返回非 0，不发 SIGKILL（由调用方决定）。
@@ -270,11 +345,12 @@ massdb_oss_stop() {
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--timeout)
-			timeout=$2
-			shift 2 || {
+			[ $# -ge 2 ] || {
 				massdb_oss_err "--timeout 需要秒数"
 				return 2
 			}
+			timeout=$2
+			shift 2
 			;;
 		-h | --help)
 			echo "用法: stop_$ROLE.sh [--timeout 秒]"
@@ -300,21 +376,26 @@ massdb_oss_stop() {
 		return 0
 	fi
 	if ! massdb_oss_alive "$pid"; then
-		rm -f "$PID_FILE"
-		massdb_oss_log "未在运行（清理残留的 pid 文件，pid $pid）"
+		massdb_oss_rm_pid_if "$pid"
+		massdb_oss_log "未在运行（清理残留的 pid 文件，pid ${pid}）"
 		return 0
 	fi
 	if ! massdb_oss_is_ours "$pid"; then
-		rm -f "$PID_FILE"
+		massdb_oss_rm_pid_if "$pid"
 		massdb_oss_log "pid $pid 不是本角色的 weed 进程，按残留 pid 文件清理，未发送信号"
 		return 0
 	fi
-	if ! kill -TERM "$pid"; then
+	if ! kill -TERM "$pid" 2>/dev/null; then
+		if ! massdb_oss_alive "$pid"; then
+			massdb_oss_rm_pid_if "$pid"
+			massdb_oss_log "已停止（等待 0 秒）"
+			return 0
+		fi
 		massdb_oss_err "向 pid $pid 发送 SIGTERM 失败"
 		return 1
 	fi
 	massdb_oss_log "已向 pid $pid 发送 SIGTERM，最多等待 $timeout 秒"
-	while massdb_oss_alive "$pid"; do
+	while massdb_oss_alive "$pid" && massdb_oss_is_ours "$pid"; do
 		if [ "$waited" -ge "$timeout" ]; then
 			massdb_oss_err "等待 $timeout 秒后 pid $pid 仍在运行（未发送 SIGKILL）"
 			return 1
@@ -322,6 +403,6 @@ massdb_oss_stop() {
 		sleep 1
 		waited=$((waited + 1))
 	done
-	rm -f "$PID_FILE"
+	massdb_oss_rm_pid_if "$pid"
 	massdb_oss_log "已停止（等待 ${waited} 秒）"
 }

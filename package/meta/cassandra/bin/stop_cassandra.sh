@@ -41,22 +41,27 @@ if ! pid=$(cass_pid_from_file); then
 	exit 0
 fi
 if ! cass_alive "$pid"; then
-	rm -f "$PID_FILE"
-	cass_log "未在运行（清理残留的 pid 文件，pid $pid）"
+	cass_rm_pid_if "$pid"
+	cass_log "未在运行（清理残留的 pid 文件，pid ${pid}）"
 	exit 0
 fi
 if ! cass_is_ours "$pid"; then
-	rm -f "$PID_FILE"
+	cass_rm_pid_if "$pid"
 	cass_log "pid $pid 不是 CassandraDaemon，按残留 pid 文件清理，未发送信号"
 	exit 0
 fi
-if ! kill -TERM "$pid"; then
+if ! kill -TERM "$pid" 2>/dev/null; then
+	if ! cass_alive "$pid"; then
+		cass_rm_pid_if "$pid"
+		cass_log "已停止（等待 0 秒）"
+		exit 0
+	fi
 	cass_err "向 pid $pid 发送 SIGTERM 失败"
 	exit 1
 fi
 cass_log "已向 pid $pid 发送 SIGTERM，最多等待 $timeout 秒"
 waited=0
-while cass_alive "$pid"; do
+while cass_alive "$pid" && cass_is_ours "$pid"; do
 	if [ "$waited" -ge "$timeout" ]; then
 		cass_err "等待 $timeout 秒后 pid $pid 仍在运行（未发送 SIGKILL）"
 		exit 1
@@ -64,5 +69,5 @@ while cass_alive "$pid"; do
 	sleep 1
 	waited=$((waited + 1))
 done
-rm -f "$PID_FILE"
+cass_rm_pid_if "$pid"
 cass_log "已停止（等待 ${waited} 秒）"
