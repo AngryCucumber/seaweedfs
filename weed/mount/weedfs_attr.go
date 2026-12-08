@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"crypto/md5"
 	"os"
 	"syscall"
 	"time"
@@ -114,10 +115,25 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				fh.setTruncatedChunks(chunks)
 			}
 		}
-		// Inline content has no chunks to cut; truncate it as well, or the
-		// filer keeps serving the old bytes.
-		if size < uint64(len(entry.Content)) {
-			entry.Content = entry.Content[:size]
+		// Inline content has no chunks to cut; resize and rehash it as well so
+		// neither truncation nor extension leaves stale bytes or stale MD5.
+		if len(entry.Content) > 0 {
+			if size == 0 {
+				entry.Content = nil
+				entry.Attributes.Md5 = nil
+			} else if size < uint64(len(entry.Content)) {
+				trimmed := make([]byte, size)
+				copy(trimmed, entry.Content[:size])
+				entry.Content = trimmed
+				sum := md5.Sum(entry.Content)
+				entry.Attributes.Md5 = sum[:]
+			} else if size > uint64(len(entry.Content)) && size <= maxInlineExtendBytes {
+				padded := make([]byte, size)
+				copy(padded, entry.Content)
+				entry.Content = padded
+				sum := md5.Sum(entry.Content)
+				entry.Attributes.Md5 = sum[:]
+			}
 		}
 		if size == 0 {
 			// Nothing of a remote object remains either: without this the

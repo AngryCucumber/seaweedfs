@@ -56,9 +56,12 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 	// passes the handle's own entry (maybeReadEntry) and does not wait,
 	// and no open waits for the reads of another file (8.23 item M2). The
 	// counter taken above keeps the handle from being released meanwhile.
-	if fh.GetEntry().GetEntry() != entry {
+	if found && fh.GetEntry().GetEntry() != entry {
 		fh.entryLock.Lock()
-		if fh.GetEntry().GetEntry() != entry {
+		// Never overwrite a reused handle holding uncommitted local mutations
+		// (dirty metadata or pending hidden-content truncations) with a stale
+		// entry read concurrently from metaCache before those mutations.
+		if fh.GetEntry().GetEntry() != entry && !fh.dirtyMetadata && fh.hiddenCut.Load() == 0 {
 			fh.SetEntry(entry)
 		}
 		fh.entryLock.Unlock()

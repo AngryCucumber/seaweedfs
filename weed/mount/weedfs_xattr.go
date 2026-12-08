@@ -6,7 +6,10 @@ import (
 	"syscall"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	sys "golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -112,8 +115,11 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 		return fuse.ENOENT
 	}
 	if fh != nil {
+		fhActiveLock := fh.wfs.fhLockTable.AcquireLock("SetXAttr", fh.fh, util.ExclusiveLock)
+		defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
+		entry = fh.GetEntry().GetEntry()
 	}
 
 	if entry.Extended == nil {
@@ -195,8 +201,26 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 		return fuse.OK
 	}
 	if fh != nil {
+		fhActiveLock := fh.wfs.fhLockTable.AcquireLock("RemoveXAttr", fh.fh, util.ExclusiveLock)
+		defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+		fh.maybeRetryRead()
+		if err := fh.hiddenFlushError(); err != nil {
+			return fuse.EIO
+		}
 		fh.entryLock.Lock()
-		defer fh.entryLock.Unlock()
+		entry = fh.GetEntry().GetEntry()
+		if entry == nil || entry.Extended == nil {
+			fh.entryLock.Unlock()
+			return fuse.ENOATTR
+		}
+		if _, found := entry.Extended[XATTR_PREFIX+attr]; !found {
+			fh.entryLock.Unlock()
+			return fuse.ENOATTR
+		}
+		delete(entry.Extended, XATTR_PREFIX+attr)
+		cloned := proto.Clone(entry).(*filer_pb.Entry)
+		fh.entryLock.Unlock()
+		return wfs.saveEntry(path, cloned)
 	}
 
 	if entry.Extended == nil {

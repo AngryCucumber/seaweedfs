@@ -48,7 +48,7 @@ func (fh *FileHandle) readFromChunks(buff []byte, offset int64) (int64, int64, e
 
 	fileSize := int64(entry.Attributes.FileSize)
 	if fileSize == 0 {
-		fileSize = int64(filer.FileSize(entry.GetEntry()))
+		fileSize = int64(entry.FileSize())
 	}
 
 	if fileSize == 0 {
@@ -66,9 +66,13 @@ func (fh *FileHandle) readFromChunks(buff []byte, offset int64) (int64, int64, e
 	}
 
 	if offset < int64(len(entry.Content)) {
-		totalRead := copy(buff, entry.Content[offset:])
-		glog.V(4).Infof("file handle read cached %s [%d,%d] %d", fileFullPath, offset, offset+int64(totalRead), totalRead)
-		return int64(totalRead), 0, nil
+		want := int(min(int64(len(buff)), fileSize-offset))
+		n := copy(buff[:want], entry.Content[offset:])
+		if n < want {
+			clear(buff[n:want])
+		}
+		glog.V(4).Infof("file handle read cached %s [%d,%d] %d", fileFullPath, offset, offset+int64(want), want)
+		return int64(want), 0, nil
 	}
 
 	totalRead, ts, err := fh.entryChunkGroup.ReadDataAt(fileSize, buff, offset)
@@ -99,15 +103,22 @@ var cacheRemoteObject = func(wfs *WFS, request *filer_pb.CacheRemoteObjectToLoca
 func (fh *FileHandle) downloadRemoteEntry() error {
 	fh.remoteDownloadLock.Lock()
 	defer fh.remoteDownloadLock.Unlock()
+	var origRemote *filer_pb.RemoteEntry
 	fh.entryLock.RLock()
-	remoteOnly := fh.GetEntry().IsInRemoteOnly()
+	if e := fh.GetEntry(); e.IsInRemoteOnly() && e.RemoteEntry != nil {
+		origRemote = proto.Clone(e.RemoteEntry).(*filer_pb.RemoteEntry)
+	}
 	fh.entryLock.RUnlock()
-	if !remoteOnly {
+	if origRemote == nil {
 		return nil
 	}
 
 	fileFullPath := fh.FullPath()
 	dir, name := fileFullPath.DirAndName()
+
+	// Mark before calling the filer so its async CacheRemoteObjectToLocalCluster
+	// metadata event cannot revert metaCache after a subsequent truncate/flush.
+	fh.wfs.markRemoteDownload(fileFullPath, origRemote)
 
 	request := &filer_pb.CacheRemoteObjectToLocalClusterRequest{
 		Directory: dir,
@@ -116,14 +127,17 @@ func (fh *FileHandle) downloadRemoteEntry() error {
 	glog.V(4).Infof("download entry: %v", request)
 	resp, err := cacheRemoteObject(fh.wfs, request)
 	if err != nil {
+		fh.wfs.unmarkRemoteDownload(fileFullPath)
 		return fmt.Errorf("CacheRemoteObjectToLocalCluster file %s: %v", fileFullPath, err)
 	}
 	if resp.GetEntry() == nil {
+		fh.wfs.unmarkRemoteDownload(fileFullPath)
 		return fmt.Errorf("CacheRemoteObjectToLocalCluster file %s: no longer a remote object", fileFullPath)
 	}
 	cached := resp.Entry
 	group, err := filer.NewChunkGroup(fh.wfs.LookupFn(), fh.wfs.chunkCache, cached.Chunks)
 	if err != nil {
+		fh.wfs.unmarkRemoteDownload(fileFullPath)
 		return err
 	}
 	fh.wfs.metaCache.InsertEntry(context.Background(), fh.wfs.localEntryFromFiler(dir, cached))
@@ -262,6 +276,9 @@ func (fh *FileHandle) takeCachedEntry(cached *filer_pb.Entry, group *filer.Chunk
 			takeCachedContent(e, cached)
 		})
 	} else {
+		if cached.Attributes == nil {
+			cached.Attributes = &filer_pb.FuseAttributes{}
+		}
 		cached.Attributes.FileSize = filer.FileSize(cached)
 		fh.entry.SetEntry(cached)
 	}
@@ -272,6 +289,9 @@ func (fh *FileHandle) takeCachedEntry(cached *filer_pb.Entry, group *filer.Chunk
 // takeCachedContent puts the cached content of a remote object into e: inline
 // bytes, chunks, remote object, size and md5.
 func takeCachedContent(e, cached *filer_pb.Entry) {
+	if e.Attributes == nil {
+		e.Attributes = &filer_pb.FuseAttributes{}
+	}
 	e.Content, e.ContentHidden, e.Chunks, e.RemoteEntry = cached.Content, cached.ContentHidden, cached.Chunks, cached.RemoteEntry
 	e.Attributes.FileSize = filer.FileSize(cached)
 	e.Attributes.Md5 = cached.GetAttributes().GetMd5()

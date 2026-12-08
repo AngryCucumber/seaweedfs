@@ -286,6 +286,9 @@ func (fh *FileHandle) takeRefetchedEntry(f *readFailure, fresh *filer_pb.Entry, 
 	}
 	replaced := !fh.dirtyMetadata
 	if replaced {
+		if fresh.Attributes == nil {
+			fresh.Attributes = &filer_pb.FuseAttributes{}
+		}
 		fresh.Attributes.FileSize = filer.FileSize(fresh)
 		fh.entry.SetEntry(fresh)
 	} else {
@@ -311,7 +314,12 @@ func (fh *FileHandle) takeRefetchedEntry(f *readFailure, fresh *filer_pb.Entry, 
 // remote object that the filer holds now cannot be, so the content stays
 // hidden and a flush is refused by the filer (CONTENT_HIDDEN) instead of
 // dropping them.
+const maxInlineExtendBytes = 1 << 20
+
 func (fh *FileHandle) takeContent(e, fresh *filer_pb.Entry) error {
+	if e.Attributes == nil {
+		e.Attributes = &filer_pb.FuseAttributes{}
+	}
 	cut := fh.hiddenCut.Load()
 	if cut == 0 && e.Attributes.FileSize == fh.hiddenSize.Load() {
 		e.Content, e.Chunks, e.RemoteEntry = fresh.Content, fresh.Chunks, fresh.RemoteEntry
@@ -319,27 +327,40 @@ func (fh *FileHandle) takeContent(e, fresh *filer_pb.Entry) error {
 		e.Attributes.Md5 = fresh.GetAttributes().GetMd5()
 	} else if len(fresh.Chunks) > 0 || fresh.RemoteEntry != nil {
 		return fmt.Errorf("size changed on this handle while the content, now in chunks or a remote object, was hidden: %w", filer_pb.ErrContentHidden)
+	} else if e.Attributes.FileSize > maxInlineExtendBytes {
+		return fmt.Errorf("inline content extended past %d bytes while hidden: %w", maxInlineExtendBytes, filer_pb.ErrContentHidden)
 	} else {
 		e.Content, e.Chunks, e.RemoteEntry = keptContent(fresh.Content, e.Attributes.FileSize, cut), nil, nil
 		// The content differs from the filer's, so its md5 does too.
-		sum := md5.Sum(e.Content)
-		e.Attributes.Md5 = sum[:]
+		if len(e.Content) > 0 {
+			sum := md5.Sum(e.Content)
+			e.Attributes.Md5 = sum[:]
+		} else {
+			e.Attributes.Md5 = nil
+		}
 	}
 	e.ContentHidden = false
 	return nil
 }
 
-// keptContent returns the content taken back from the filer as truncations
-// not flushed yet left it: cut to the local size, and zero from the
-// smallest size the handle truncated it to (truncateHidden).
+// keptContent returns the content taken back from the filer as truncations or
+// extensions not flushed yet left it: resized to size (zero-padded when grown)
+// and zeroed from the smallest size the handle truncated it to (truncateHidden).
 func keptContent(content []byte, size, cut uint64) []byte {
-	if size < uint64(len(content)) {
-		content = content[:size]
+	if size == 0 {
+		return nil
 	}
-	if cut == 0 || cut >= uint64(len(content)) {
+	keepLen := uint64(len(content))
+	if size < keepLen {
+		keepLen = size
+	}
+	if cut > 0 && cut < keepLen {
+		keepLen = cut
+	}
+	if size == keepLen && size == uint64(len(content)) {
 		return content
 	}
-	kept := make([]byte, len(content))
-	copy(kept, content[:cut])
+	kept := make([]byte, size)
+	copy(kept, content[:keepLen])
 	return kept
 }

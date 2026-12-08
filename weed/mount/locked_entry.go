@@ -1,13 +1,21 @@
 package mount
 
 import (
-	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"sync"
+
+	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 )
 
 type LockedEntry struct {
 	*filer_pb.Entry
 	sync.RWMutex
+}
+
+func (le *LockedEntry) FileSize() uint64 {
+	le.RLock()
+	defer le.RUnlock()
+	return filer.FileSize(le.Entry)
 }
 
 func (le *LockedEntry) GetEntry() *filer_pb.Entry {
