@@ -1254,6 +1254,33 @@ MassDB Manager 的 OSS 计划 O1（部署中心用的安装包）与 O2（签发
 
 未做：N4 不修所以没有实测；N3 没有清理的在途分块副本没有计量；Linux CI 的精确命令（含 `tikv` 标签）本轮没有重跑。线上部署（`/data/massdb-oss`、Redis 7100–7105、Cassandra）没有触碰，其进程在测试前后的 pid 与运行时长连续；测试进程已停止，命名空间里的 iptables 规则已删除。提交：`d59176930`（N1、N2）、`bd4df872e`（N3）、`38be48d68`（N5）。
 
+### 8.25 全面边界审计、形式化反例、属性测试与热路径优化（2026-12-08）
+
+对 `3.84..HEAD` 全量改动做了一次覆盖 6 大子系统的对抗性审查与打磨，严格遵守 P0 契约与既有 wire/proto 兼容性（`master.proto`、`filer.proto` 与 `cassandra.yaml.patch` 的 `AllowAllAuthorizer` 未改）。所有定位到的漏洞均先构造可运行反例验证，修复后将全部 **28 个反例** 永久纳入默认 `go test`，并将 8.1–8.24 的全部 44 个历史 `[fix]` 提交转化为 **22 个属性/状态机测试** 与 Fuzz 种子。
+
+关键修复与改动：
+
+1. **许可共识、状态机与热路径（`weed/license/`、`weed/server/master_license*.go`、`weed/stats/metrics.go`）。**
+   - 将 1,806 行 `manager.go` 按职责拆分为 `manager.go`、`manager_sync.go`、`manager_membership.go`、`manager_status.go`。
+   - `reconcileLocked` 改为写前持久化（WAL）+ `persistMu` + 双重任期/Leader 栅栏；`JoinMaster` / `RemoveMaster` 强制在变更 Raft 成员前完成新旧配置交集持久化，并在成员更新时先移旧 peer 再加新 peer（`raft_hashicorp.go`）；所有状态变更改为落盘成功后再提交内存与递增 `version`；`ledgerDirty` 保持已发布账本版本不可变；修复 `ClockState.Merge` 擦除 `CLOCK_SUSPECT`、修复时钟后残留 `denyReason`、`ApplySync` 未校验 `Prev` 部署 ID、失联 peer 零值 ack、`Import` 采纳领先态后误返回成功、`ApplyLicenseFile` 计入过期宽限节点、`Snapshot.Reason` 并发跨 `not_before` 误报 `FEATURE_MISSING`；`RECONCILING` 期间稳态流不再下发未决 `LicenseUpdate`；Master 专属 Prometheus Gauge 改为启动 Master 时延迟注册（`RegisterMasterLicenseMetrics`），非 Master 进程不再暴露伪 0 指标。
+   - `Node` 与 `Guard` 合并 `(snap, now, allow)` 为单一不可变 `atomic.Pointer[guardState]`，根治 `tick`/`Apply` 交错黑洞；`InternalTokenValid` 改为预编码 `[44]byte` 常量时间零解码比对；`Ledger` 维护 $O(1)$ `usage`/`online` 增量计数与惰性排序缓存；指标采集改用零分配 `Manager.Metrics()`；`ApplySync` 原文匹配走零验签快路径；`WaitReconciled` 改为通道广播；`licensePeerGuard` 预解析 `netip.Addr`/`netip.Prefix`，并将 DNS 解析脱离调用方 `ctx`（防止取消污染负缓存），增加 per-host in-flight singleflight 合并与 50ms 对冲并发解析，避免多主机名 DNS 慢查询叠加超 `peerRPCTimeout`。
+2. **安全边界与 Filer 合并规则（`weed/server/volume_*.go`、`weed/filer/filer_rename.go`、`weed/server/filer_license.go`、`weed/server/filer_grpc_server*.go`）。**
+   - Volume 数据拷贝/EC/Tail 远端拉取前校验目标地址属于集群拓扑（5 秒 TTL 缓存，无 Master 时 fail-closed），禁止向任意地址或元数据扩展（`.idx/.ecx/.ecj/.vif`）外发 `internal_read_key`，封堵 SSRF 窃钥。
+   - `Filer.CanRename` 通过 `DetectBucket(sourcePath)` 阻断将整个 Bucket 或 `/buckets` 根移入 `/etc` 等豁免目录。
+   - `licenseContentExempt` 增加规范路径零分配快路径；预绑定 5 个拒绝计数 `prometheus.Counter`；`licenseContentFilter` 逐条重验动态内部令牌并在 `OnLicenseReject` 时清零；`UpdateEntry` 要求有效许可下无元数据变化时不复活旧内联内容（修复有效许可稀疏写破坏），`CreateEntry` 的无标记旧客户端兜底限定为仅在拒读期间生效（既保护旧版 mount 刷盘又严格保持 8.24 N4 在有效许可下 `ftruncate(0)+ftruncate(N)` 为全零的语义）。
+   - `volume_grpc_client_to_master.go` 补全全部 `deltaBeat`/`emptyBeat` 的 `LicenseInstance` 及流拒收回调；`wdclient` 稳态 `Recv` 补齐许可拒收回调；删除未使用的 `cluster.ListAllClusterNodes`。
+3. **FUSE Mount 并发与内联截断（`weed/mount/`）。**
+   - `downloadRemoteEntry` 标记远端下载周期防止 `meta_cache` 事件回退；`AcquireFileHandle` 拒绝覆写处于 `dirtyMetadata` 或 `hiddenCut != 0` 的活动句柄；`invalidateHandle` 清除 `dirtyMetadata`；隐藏与可见内联文件扩展截断统一安全补零（上限 1 MiB）并重算 MD5；`LockedEntry.FileSize()` 消除 `Lseek` 与 `addUploadedChunk` 的数据竞争；统一锁序 `fhLockTable -> readRetryLock -> entryLock -> LockedEntry` 消除 `doFlush`/`SetXAttr`/`RemoveXAttr` 竞态；补齐 `Attributes == nil` 防御。
+4. **Filer 日志引导、HTTP、复制与工具链（`weed/filer/`、`weed/util/http/`、`weed/replication/`、`weed/remote_storage/`、`weed/command/`、`weed/shell/`）。**
+   - 修复 UTC 午夜跨天 `checkBootstrapLogCoverage` 误判缺日志崩溃循环及 `meta_aggregator` 同纳秒 `ErrContentHidden` 跳过事件；Manifest 读取失败安全传播避免 `IntervalList.Front()` 空指针 Panic 或误判垃圾分块；修复损坏 Gzip 头空指针 Panic 与已输出字节后错误重试重复吐数；将 `b2sink`、`gcssink`、`localsink` 的延迟打开与出错中止流式写入统一抽为 `repl_util.StreamEntryToWriter`；修复 `filer.sync` 重试原地修改 `NewParentPath`、`MetadataProcessor` 泄漏、远端重命名先写后删及 `filer.cat`/`fs.meta.save` 原子临时文件落盘。
+5. **Cassandra 存储层与运维打包脚本（`weed/filer/cassandra/`、`package/**`）。**
+   - 新增 `clampCqlLimit`（钳制至 `math.MaxInt32`）消除 `ListDirectoryEntries` 的 CQL `int32` 溢出，`partitionValue` 采用栈缓冲将堆分配降至理论最低 1 次；修复 `jmx-exporter.yaml` 通用规则聚合 MBean 指标冲突。
+   - 启停与构建脚本引入原子 `mkdir` 锁、`$$` 隔离临时 PID 文件、macOS 含空格路径进程校验、尾随逗号校验、端口号范围校验、`pkginfo` 生产公钥强校验与原子发布；修复 7 个脚本中 17 处 macOS Bash 3.2 下未加花括号的 `$var` 紧邻全角中文标点被误解析的缺陷；`scripts_test.sh` 环回探测增加 `--noproxy 127.0.0.1`。
+
+性能复测（Apple M5 Pro，`-count=10 -benchmem` 中位数）：`Ledger.Usage` **26,007x**（5,836 ns → 0.22 ns）、`Manager.Metrics` 替代 `Status` **3,674x**（130.3 µs / 82 KB → 35.5 ns / 0 B）、`ApplySync` 未变更快路径 **325x**（66.3 µs / 369 allocs → 204 ns / 1 alloc）、`Manager.Status` **30.3x**、`PeerGuard.allows` **25.3x**（74.1 ns → 2.93 ns）、`licenseContentExempt` **2.38x–3.80x**（0 allocs）、`licenseContentFilter` 拒绝路径 **3.15x**、`parseStrictJSON` **2.79x**（-68% allocs）、`Cassandra.partitionValue` **1.37x**（4 → 1 alloc）。
+
+验证：macOS `go test -race`（`license`、`mount`、`filer`、`filer/cassandra`、`storage`、`util/http`、`replication/...`、`stats`、`cluster`）与 `CGO_ENABLED=0 go test`（`server`、`command`、`shell`、`s3api`、`wdclient`）全绿，28/28 反例与 22/22 属性测试全绿，`weed` 与 `pkginfo` 编译通过，`REAL_WEED` 驱动的 `package/test/scripts_test.sh` 56/56 通过，`go vet` 在修改代码上零新增告警。
+
 ---
 
 ## 9. 取舍（2026-10-13 用户已确认，确认结果见 P0 契约第 6 节）
