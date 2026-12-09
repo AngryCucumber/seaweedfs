@@ -8,7 +8,7 @@
 //	                                      base64url string for -ldflags
 //	pkginfo package-json -commit C -arch A [-large-disk] [-trust-b64 S]
 //	                                      print package.json
-//	pkginfo check-binary <weed> <package.json>
+//	pkginfo check-binary <binary> <package.json>
 //	                                      the trust recorded in package.json
 //	                                      must appear verbatim in the binary
 package main
@@ -176,7 +176,7 @@ func packageJSON(args []string) error {
 
 func checkBinary(args []string) error {
 	if len(args) != 2 {
-		return fmt.Errorf("usage: pkginfo check-binary <weed> <package.json>")
+		return fmt.Errorf("usage: pkginfo check-binary <binary> <package.json>")
 	}
 	binary, err := os.ReadFile(args[0])
 	if err != nil {

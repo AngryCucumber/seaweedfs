@@ -1,12 +1,12 @@
 # shellcheck shell=bash
 # MassDB OSS 角色启停的公共逻辑，由 <角色>/bin/start_<角色>.sh、stop_<角色>.sh 引用，不单独执行。
 # 引用前由角色脚本设置：
-#   ROLE              角色名，同时是 weed 子命令：master / volume / filer / s3
+#   ROLE              角色名，同时是 oss 子命令：master / volume / filer / s3
 #   REQUIRED_DIRS     （启动）必须在 <角色>.conf 里设置、且目录已存在的键，空格分隔，如 "mdir"
 #   STOP_TIMEOUT      （停止）等待进程退出的秒数，环境变量可覆盖
 #
 # 安装包布局（package/README.md）：
-#   <包根>/bin/weed                  weed 二进制（技术来源 SeaweedFS）
+#   <包根>/bin/oss                   MassDB OSS 二进制（技术来源 SeaweedFS）
 #   <包根>/<角色>/conf/<角色>.conf    启动参数，一行一个 key = value
 #   <包根>/<角色>/conf/*.toml         toml 配置；WEED_CONFIG_DIR 和 -config_dir 都指向这里
 #   <包根>/<角色>/bin/<角色>.pid      进程号
@@ -21,9 +21,9 @@ ROLE_CONF_DIR=$ROLE_HOME/conf
 ROLE_CONF=$ROLE_CONF_DIR/$ROLE.conf
 PID_FILE=$ROLE_BIN/$ROLE.pid
 LOCK_DIR=$ROLE_BIN/.$ROLE.lock
-WEED=$MASSDB_OSS_HOME/bin/weed
+OSS_BIN=$MASSDB_OSS_HOME/bin/oss
 
-# weed 的全局参数（glog 与 -config_dir），必须写在子命令之前
+# oss 的全局参数（glog 与 -config_dir），必须写在子命令之前
 WEED_GLOBAL_KEYS=" logdir v vmodule logtostderr alsologtostderr stderrthreshold log_backtrace_at config_dir "
 
 massdb_oss_log() {
@@ -42,8 +42,8 @@ massdb_oss_trim() {
 }
 
 # 读 <角色>.conf 到 CONF_KEYS / CONF_VALUES。格式：一行一个 key = value，按第一个 = 拆分，
-# 键值两侧空白去掉；# 开头的行和空行跳过；值原样传给 weed，不做引号和变量展开；
-# 多值按 weed 的写法用逗号连接；同一个键出现两次报错。
+# 键值两侧空白去掉；# 开头的行和空行跳过；值原样传给 oss，不做引号和变量展开；
+# 多值按 oss 的写法用逗号连接；同一个键出现两次报错。
 massdb_oss_read_conf() {
 	CONF_KEYS=()
 	CONF_VALUES=()
@@ -92,7 +92,7 @@ massdb_oss_conf_get() {
 	return 1
 }
 
-# 生成 WEED_ARGS：全局参数 + 子命令 + 子命令参数。值为空的键跳过（用 weed 默认值）。
+# 生成 WEED_ARGS：全局参数 + 子命令 + 子命令参数。值为空的键跳过（用 oss 默认值）。
 # 没设 logdir 时用 <角色>/log，没设 config_dir 时用 <角色>/conf。
 massdb_oss_build_args() {
 	local global=() role=() i key value
@@ -169,7 +169,7 @@ massdb_oss_proc_args() {
 	[ ${#PROC_ARGS[@]} -gt 0 ]
 }
 
-# 进程是本角色的 weed：可执行文件名为 weed，第一个不以 - 开头的参数是本角色子命令。
+# 进程是本角色的 oss：可执行文件名为 oss，第一个不以 - 开头的参数是本角色子命令。
 # 用于识别 pid 被别的进程复用的残留 pid 文件。无 /proc 时先用 ps -o comm= 校验
 # 可执行文件名（兼容安装路径与参数里含空格的场景）。
 massdb_oss_is_ours() {
@@ -177,7 +177,7 @@ massdb_oss_is_ours() {
 	if [ -r "/proc/$1/cmdline" ]; then
 		massdb_oss_proc_args "$1" || return 1
 		case ${PROC_ARGS[0]} in
-		weed | */weed) ;;
+		oss | */oss) ;;
 		*) return 1 ;;
 		esac
 		for word in "${PROC_ARGS[@]:1}"; do
@@ -192,7 +192,7 @@ massdb_oss_is_ours() {
 	comm=$(ps -o comm= -p "$1" 2>/dev/null) || return 1
 	comm=$(massdb_oss_trim "$comm")
 	case $comm in
-	weed | */weed) ;;
+	oss | */oss) ;;
 	*) return 1 ;;
 	esac
 	args=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 1
@@ -265,7 +265,7 @@ massdb_oss_start() {
 		--daemon) daemon=1 ;;
 		-h | --help)
 			echo "用法: start_$ROLE.sh [--daemon]"
-			echo "  按 $ROLE_CONF 启动 weed ${ROLE}；--daemon 时后台运行，输出写 <logdir>/$ROLE.out"
+			echo "  按 $ROLE_CONF 启动 oss ${ROLE}；--daemon 时后台运行，输出写 <logdir>/$ROLE.out"
 			return 0
 			;;
 		*)
@@ -274,8 +274,8 @@ massdb_oss_start() {
 			;;
 		esac
 	done
-	if [ ! -x "$WEED" ]; then
-		massdb_oss_err "找不到可执行的 $WEED"
+	if [ ! -x "$OSS_BIN" ]; then
+		massdb_oss_err "找不到可执行的 $OSS_BIN"
 		return 1
 	fi
 	cd "$ROLE_HOME" || return 1
@@ -310,15 +310,15 @@ massdb_oss_start() {
 		massdb_oss_write_pid $$ || { massdb_oss_unlock; return 1; }
 		massdb_oss_unlock
 		trap - EXIT
-		exec "$WEED" "${WEED_ARGS[@]}"
+		exec "$OSS_BIN" "${WEED_ARGS[@]}"
 	fi
 
 	out=$LOG_DIR/$ROLE.out
-	echo "==== $(date '+%Y-%m-%d %H:%M:%S') start: $WEED ${WEED_ARGS[*]}" >>"$out" || { massdb_oss_unlock; return 1; }
+	echo "==== $(date '+%Y-%m-%d %H:%M:%S') start: $OSS_BIN ${WEED_ARGS[*]}" >>"$out" || { massdb_oss_unlock; return 1; }
 	if command -v setsid >/dev/null 2>&1; then
-		setsid nohup "$WEED" "${WEED_ARGS[@]}" >>"$out" 2>&1 </dev/null &
+		setsid nohup "$OSS_BIN" "${WEED_ARGS[@]}" >>"$out" 2>&1 </dev/null &
 	else
-		nohup "$WEED" "${WEED_ARGS[@]}" >>"$out" 2>&1 </dev/null &
+		nohup "$OSS_BIN" "${WEED_ARGS[@]}" >>"$out" 2>&1 </dev/null &
 	fi
 	pid=$!
 	if ! massdb_oss_write_pid "$pid"; then
@@ -382,7 +382,7 @@ massdb_oss_stop() {
 	fi
 	if ! massdb_oss_is_ours "$pid"; then
 		massdb_oss_rm_pid_if "$pid"
-		massdb_oss_log "pid $pid 不是本角色的 weed 进程，按残留 pid 文件清理，未发送信号"
+		massdb_oss_log "pid $pid 不是本角色的 oss 进程，按残留 pid 文件清理，未发送信号"
 		return 0
 	fi
 	if ! kill -TERM "$pid" 2>/dev/null; then

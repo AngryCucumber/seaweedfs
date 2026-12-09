@@ -70,13 +70,13 @@ if [ -z "${FAKE_WEED:-}" ]; then
 	(cd "$ROOT" && CGO_ENABLED=0 go build -o "$FAKE_WEED" ./package/test/fakeweed) || exit 1
 fi
 
-# 用 package/ 的源文件组一个安装包目录，bin/weed 换成假 weed
+# 用 package/ 的源文件组一个安装包目录，bin/oss 换成假二进制
 fresh_package() {
 	rm -rf "$PKG"
 	mkdir -p "$PKG/bin"
 	cp "$ROOT/package/bin/massdb-oss-role.sh" "$PKG/bin/"
-	cp "$1" "$PKG/bin/weed"
-	chmod 755 "$PKG/bin/weed"
+	cp "$1" "$PKG/bin/oss"
+	chmod 755 "$PKG/bin/oss"
 	local role
 	for role in master volume filer s3; do
 		mkdir -p "$PKG/$role"
@@ -133,7 +133,7 @@ fi
 expect "WEED_CONFIG_DIR 指向角色 conf 目录" '[ "$(record_value "$FAKE_WEED_RECORD" WEED_CONFIG_DIR)" = "$PKG/master/conf" ]'
 expect "工作目录是角色目录" '[ "$(record_value "$FAKE_WEED_RECORD" cwd)" = "$PKG/master" ]'
 expect "标准输出写 <logdir>/master.out" 'grep -q "fakeweed started" "$T/log/master/master.out"'
-expect "master.out 记有启动命令行" 'grep -q "^==== .* start: $PKG/bin/weed -logdir=" "$T/log/master/master.out"'
+expect "master.out 记有启动命令行" 'grep -q "^==== .* start: $PKG/bin/oss -logdir=" "$T/log/master/master.out"'
 if command -v setsid >/dev/null 2>&1; then
 	expect "setsid：weed 在自己的会话里" '[ "$(ps -o sid= -p "$pid" | tr -d " ")" = "$pid" ]'
 else

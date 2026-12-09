@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# MassDB OSS master 启动脚本（weed master，技术来源 SeaweedFS）：按 ../conf/master.conf 启动。
+# MassDB OSS master 启动脚本（oss master，技术来源 SeaweedFS）：按 ../conf/master.conf 启动。
 # 用法: start_master.sh [--daemon]
 ROLE=master
 REQUIRED_DIRS="mdir"

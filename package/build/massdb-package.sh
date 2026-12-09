@@ -111,7 +111,7 @@ for arch in $ARCHS; do
 		ldflags="$ldflags -X github.com/seaweedfs/seaweedfs/weed/license.testTrustManifest=$trust_b64"
 	fi
 	echo "massdb-package: 构建 $name"
-	(cd "$ROOT/weed" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -tags "$tags" -ldflags "$ldflags" -o "$stage/bin/weed" .)
+	(cd "$ROOT/weed" && CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -tags "$tags" -ldflags "$ldflags" -o "$stage/bin/oss" .)
 
 	install -m 644 "$ROOT/package/bin/massdb-oss-role.sh" "$stage/bin/"
 	for role in master volume filer s3; do
@@ -126,7 +126,7 @@ for arch in $ARCHS; do
 	[ "$large" = true ] && args+=(-large-disk)
 	[ -n "$trust_b64" ] && args+=(-trust-b64 "$trust_b64")
 	pkginfo package-json "${args[@]}" >"$stage/package.json"
-	pkginfo check-binary "$stage/bin/weed" "$stage/package.json"
+	pkginfo check-binary "$stage/bin/oss" "$stage/package.json"
 
 	tmp_tar=$WORK/$name.tar.gz
 	tmp_sha=$WORK/$name.tar.gz.sha256
