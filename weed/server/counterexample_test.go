@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
+	dto "github.com/prometheus/client_model/go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb"
 	"github.com/seaweedfs/seaweedfs/weed/license"
@@ -18,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -549,5 +552,83 @@ func TestRegression_P1_CreateEntryOldClientHardLinkPreservesSharedContent(t *tes
 		if string(stored.Content) != "secret" {
 			t.Fatalf("P1-REM-8 regression: flagless hard-link CreateEntry wiped content of %s: got %q, want \"secret\"", p, stored.Content)
 		}
+	}
+}
+
+// TestRegression_P2_ServerEdgeCases covers remaining server P2/P3 items:
+//   - Zero-value licensePeerGuard.resolve does not panic on nil map
+//   - Single uncached DNS lookup in allows() honors ctx cancellation promptly
+//   - licenseNoteDenied stays connected after LicenseDeniedReadsCounter.Reset()
+//   - Valid-license legacy CreateEntry chmod keeps inline content while Mtime sparse overwrite does not
+func TestRegression_P2_ServerEdgeCases(t *testing.T) {
+	// 1. Zero-value licensePeerGuard.resolve must not panic + single uncached host respects ctx cancel.
+	orig := licensePeerLookupIP
+	defer func() { licensePeerLookupIP = orig }()
+	licensePeerLookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		if host == "fast-zero" {
+			return []net.IP{net.ParseIP("10.0.0.9")}, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(800 * time.Millisecond):
+			return nil, nil
+		}
+	}
+
+	var zeroGuard licensePeerGuard
+	if ips := zeroGuard.resolve("fast-zero"); len(ips) != 1 || ips[0].String() != "10.0.0.9" {
+		t.Fatalf("P3 regression: zero-value licensePeerGuard.resolve got %v", ips)
+	}
+
+	g := newLicensePeerGuard("slow-peer:9333", nil, "")
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if g.allows(ctx, net.ParseIP("10.0.0.5"), []string{"slow-peer"}) {
+		t.Fatal("expected slow-peer canceled lookup to return false")
+	}
+	if elapsed := time.Since(start); elapsed > 400*time.Millisecond {
+		t.Fatalf("P2 regression: single uncached host lookup ignored ctx cancel (took %v)", elapsed)
+	}
+
+	// 2. licenseNoteDenied survives LicenseDeniedReadsCounter.Reset().
+	stats.LicenseDeniedReadsCounter.Reset()
+	node := licensetest.DeniedNode(t)
+	_, snap := node.Guard().AllowRead()
+	licenseNoteDenied(node, snap, "filer", licensePathFilerHttp)
+	var m dto.Metric
+	if err := stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerHttp).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	if m.GetCounter().GetValue() != 1 {
+		t.Fatalf("P3 regression: licenseNoteDenied lost connection after Reset(): counter=%v, want 1", m.GetCounter().GetValue())
+	}
+
+	// 3. Valid-license legacy CreateEntry chmod preserves inline content (consistent with UpdateEntry).
+	fs := newTestFilerServerForCounterexample(t, true)
+	bg := context.Background()
+	if err := fs.filer.CreateEntry(bg, &filer.Entry{
+		FullPath: util.FullPath("/data/renewed.txt"),
+		Attr:     filer.Attr{Mode: 0644, FileSize: 5},
+		Content:  []byte("hello"),
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.CreateEntry(bg, &filer_pb.CreateEntryRequest{
+		Directory: "/data",
+		Entry: &filer_pb.Entry{
+			Name:       "renewed.txt",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 5},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fs.filer.FindEntry(bg, util.FullPath("/data/renewed.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Content) != "hello" {
+		t.Fatalf("P2 regression: legacy CreateEntry chmod right after renewal wiped content: got %q, want \"hello\"", got.Content)
 	}
 }

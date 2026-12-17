@@ -566,14 +566,21 @@ func (m *Manager) Reconciling() bool {
 // WaitReconciled waits until this master is a reconciled leader, waking
 // immediately when reconcile completes.
 func (m *Manager) WaitReconciled(ctx context.Context) error {
+	isReconciledLeader := func() bool {
+		if !m.raft.IsLeader() {
+			return false
+		}
+		term := m.raft.Term()
+		return m.reconciled.Load() == term+1 && m.raft.IsLeader()
+	}
 	for {
-		if m.raft.IsLeader() && !m.Reconciling() {
+		if isReconciledLeader() {
 			return nil
 		}
 		m.mu.Lock()
 		ch := m.reconcileCh
 		m.mu.Unlock()
-		if m.raft.IsLeader() && !m.Reconciling() {
+		if isReconciledLeader() {
 			return nil
 		}
 		select {

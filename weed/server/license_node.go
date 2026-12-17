@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"path/filepath"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -23,16 +22,6 @@ const (
 	licensePathFilerHttp  = "filer_http"
 	licensePathFilerProxy = "filer_proxy"
 	licensePathFilerGrpc  = "filer_grpc_hidden"
-)
-
-// Pre-bound denied-read counters avoid Prometheus CounterVec label hashing and
-// mutex contention on the hot denial path.
-var (
-	deniedCounterVolumeHttp = stats.LicenseDeniedReadsCounter.WithLabelValues("volumeServer", licensePathVolumeHttp)
-	deniedCounterVolumeGrpc = stats.LicenseDeniedReadsCounter.WithLabelValues("volumeServer", licensePathVolumeGrpc)
-	deniedCounterFilerHttp  = stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerHttp)
-	deniedCounterFilerProxy = stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerProxy)
-	deniedCounterFilerGrpc  = stats.LicenseDeniedReadsCounter.WithLabelValues("filer", licensePathFilerGrpc)
 )
 
 // newLicenseNode creates the license state of a volume server or filer,
@@ -141,33 +130,7 @@ func (vs *VolumeServer) licenseInternalToken() string {
 	return ""
 }
 
-func licenseDeniedCounter(server, path string) prometheus.Counter {
-	switch path {
-	case licensePathVolumeHttp:
-		if server == "volumeServer" {
-			return deniedCounterVolumeHttp
-		}
-	case licensePathVolumeGrpc:
-		if server == "volumeServer" {
-			return deniedCounterVolumeGrpc
-		}
-	case licensePathFilerHttp:
-		if server == "filer" {
-			return deniedCounterFilerHttp
-		}
-	case licensePathFilerProxy:
-		if server == "filer" {
-			return deniedCounterFilerProxy
-		}
-	case licensePathFilerGrpc:
-		if server == "filer" {
-			return deniedCounterFilerGrpc
-		}
-	}
-	return stats.LicenseDeniedReadsCounter.WithLabelValues(server, path)
-}
-
 func licenseNoteDenied(n *license.Node, snap *license.Snapshot, server, path string) {
-	licenseDeniedCounter(server, path).Inc()
+	stats.LicenseDeniedReadsCounter.WithLabelValues(server, path).Inc()
 	n.LogDenied(path, snap.Reason(n.Guard().Now()))
 }

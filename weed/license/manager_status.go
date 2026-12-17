@@ -158,7 +158,7 @@ func (m *Manager) Status() *Status {
 		VotersAcked:   []string{},
 		VotersPending: []string{},
 	}
-	if m.trust.IsTest() {
+	if m.trust != nil && m.trust.IsTest() {
 		s.TrustRoot = "test"
 	}
 	if m.certs.Newest == nil && m.certs.Prev == nil && m.kept.reason != "" {

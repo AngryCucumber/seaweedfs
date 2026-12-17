@@ -457,33 +457,48 @@ massdb_oss_stop() {
 		;;
 	esac
 
+	massdb_oss_lock || return 1
+	trap 'massdb_oss_unlock' EXIT
+
 	if ! pid=$(massdb_oss_pid_from_file); then
 		[ -e "$PID_FILE" ] && rm -f "$PID_FILE"
+		massdb_oss_unlock
+		trap - EXIT
 		massdb_oss_log "未在运行"
 		return 0
 	fi
 	if ! massdb_oss_alive "$pid"; then
 		massdb_oss_rm_pid_if "$pid"
+		massdb_oss_unlock
+		trap - EXIT
 		massdb_oss_log "未在运行（清理残留的 pid 文件，pid ${pid}）"
 		return 0
 	fi
 	if ! massdb_oss_is_ours "$pid"; then
 		massdb_oss_rm_pid_if "$pid"
+		massdb_oss_unlock
+		trap - EXIT
 		massdb_oss_log "pid $pid 不是本角色的 oss 进程，按残留 pid 文件清理，未发送信号"
 		return 0
 	fi
 	if ! kill -TERM "$pid" 2>/dev/null; then
 		if ! massdb_oss_alive "$pid"; then
 			massdb_oss_rm_pid_if "$pid"
+			massdb_oss_unlock
+			trap - EXIT
 			massdb_oss_log "已停止（等待 0 秒）"
 			return 0
 		fi
+		massdb_oss_unlock
+		trap - EXIT
 		massdb_oss_err "向 pid $pid 发送 SIGTERM 失败"
 		return 1
 	fi
 	massdb_oss_log "已向 pid $pid 发送 SIGTERM，最多等待 $timeout 秒"
 	while massdb_oss_alive "$pid" && massdb_oss_is_ours "$pid"; do
 		if [ "$waited" -ge "$timeout" ]; then
+			massdb_oss_unlock
+			trap - EXIT
 			massdb_oss_err "等待 $timeout 秒后 pid $pid 仍在运行（未发送 SIGKILL）"
 			return 1
 		fi
@@ -491,5 +506,7 @@ massdb_oss_stop() {
 		waited=$((waited + 1))
 	done
 	massdb_oss_rm_pid_if "$pid"
+	massdb_oss_unlock
+	trap - EXIT
 	massdb_oss_log "已停止（等待 ${waited} 秒）"
 }

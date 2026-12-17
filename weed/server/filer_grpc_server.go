@@ -153,11 +153,12 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		if err := fs.licenseMergeHiddenContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, req.Entry); err != nil {
 			return nil, err
 		}
-	} else if (!req.OExcl || len(req.Entry.HardLinkId) > 0) && !fs.licenseAllowRead() && len(req.Entry.Content) == 0 && len(req.Entry.GetChunks()) == 0 && filer.FileSize(req.Entry) > 0 {
-		// While reads are denied, older clients (such as earlier weed mount doFlush
-		// or hard-link creation) drop content_hidden and write entries via CreateEntry.
-		// Preserve stored inline bytes (including shared hard-link blobs) without
-		// affecting valid-license ftruncate(0)+ftruncate(N) sparse flushes (plan 8.24 N4).
+	} else if (!req.OExcl || len(req.Entry.HardLinkId) > 0) && len(req.Entry.Content) == 0 && len(req.Entry.GetChunks()) == 0 && filer.FileSize(req.Entry) > 0 {
+		// Older clients (such as earlier weed mount doFlush or hard-link creation)
+		// drop content_hidden and write entries via CreateEntry. Preserve stored
+		// inline bytes (including shared hard-link blobs) consistently with
+		// UpdateEntry without resurrecting valid-license sparse overwrites (plan 8.24 N4).
+		allowRead := fs.licenseAllowRead()
 		var existing *filer.Entry
 		if !req.OExcl {
 			if found, findErr := fs.filer.FindEntry(ctx, util.NewFullPath(req.Directory, req.Entry.Name)); findErr == nil {
@@ -169,7 +170,7 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 				existing = found
 			}
 		}
-		if existing != nil && licenseKeepsStoredContentWithMode(existing, req.Entry, false) {
+		if existing != nil && licenseKeepsStoredContentWithMode(existing, req.Entry, allowRead) {
 			req.Entry.Content = existing.Content
 		}
 	}

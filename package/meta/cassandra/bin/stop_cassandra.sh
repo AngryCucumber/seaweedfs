@@ -35,6 +35,9 @@ case $timeout in
 	;;
 esac
 
+cass_lock || exit 1
+trap 'cass_unlock' EXIT
+
 if ! pid=$(cass_pid_from_file); then
 	[ -e "$PID_FILE" ] && rm -f "$PID_FILE"
 	cass_log "未在运行"

@@ -22,8 +22,11 @@ die() {
 	exit 1
 }
 
-# Pre-validate all target architectures before starting any build.
-for arch in $ARCHS; do
+# Pre-validate all target architectures without pathname globbing.
+arch_list=()
+read -r -a arch_list <<<"$ARCHS"
+[ ${#arch_list[@]} -gt 0 ] || die "ARCH 不能为空（支持 arm64 或 amd64）"
+for arch in "${arch_list[@]}"; do
 	case $arch in
 	arm64 | amd64) ;;
 	*) die "不支持的 ARCH: ${arch}（arm64 或 amd64）" ;;
@@ -100,7 +103,7 @@ role_conf_files() {
 
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
-for arch in $ARCHS; do
+for arch in "${arch_list[@]}"; do
 	name=massdb-oss-$version-linux-$arch$suffix
 	stage=$WORK/stage/$name
 	rm -rf "$stage"

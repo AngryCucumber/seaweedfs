@@ -214,9 +214,6 @@ func (g *licensePeerGuard) allows(ctx context.Context, ip net.IP, hosts []string
 	if len(uncached) == 0 {
 		return false
 	}
-	if len(uncached) == 1 {
-		return addrInSlice(g.resolve(uncached[0]), caller)
-	}
 	return g.allowsUncached(ctx, caller, uncached)
 }
 
@@ -325,6 +322,9 @@ func (g *licensePeerGuard) resolve(host string) []netip.Addr {
 	}
 
 	g.mu.Lock()
+	if g.resolved == nil {
+		g.resolved = make(map[string]resolvedHost)
+	}
 	g.resolved[host] = resolvedHost{ips: addrs, at: time.Now()}
 	delete(g.inflight, host)
 	call.ips = addrs

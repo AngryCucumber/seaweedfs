@@ -178,6 +178,9 @@ func (vs *VolumeServer) doHeartbeat(masterAddress pb.ServerAddress, grpcDialOpti
 				vs.maybeLicenseReject(masterAddress, recvErr)
 				return newLeader, recvErr
 			}
+			if newLeader != "" {
+				return newLeader, nil
+			}
 		case <-time.After(200 * time.Millisecond):
 		}
 		return "", sendErr

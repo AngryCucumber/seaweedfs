@@ -396,6 +396,18 @@ PY
 	expect "P1-REM-16: jmx-exporter.yaml 规则精确匹配 Mean/Max/99thPercentile 且不误匹配 MeanRate" '[ "$jmx_ok" = 1 ]'
 fi
 
+# P2-13: stop 脚本持锁与并发 start 互斥；P3-3: massdb-package.sh 拒绝空白/通配 ARCH
+mkdir -p "$PKG/master/bin/.master.lock"
+echo "$$" >"$PKG/master/bin/.master.lock/pid"
+out=$("$PKG/master/bin/stop_master.sh" 2>&1)
+status=$?
+rm -rf "$PKG/master/bin/.master.lock"
+expect "P2-13: stop_master.sh 在锁被活进程持有时拒绝并发操作" '[ "$status" = 1 ] && grep -q "另一个启停操作正在进行" <<<"$out"'
+
+out1=$(ARCH="   " bash "$ROOT/package/build/massdb-package.sh" 2>&1); r1=$?
+out2=$(ARCH="*" bash "$ROOT/package/build/massdb-package.sh" 2>&1); r2=$?
+expect "P3-3: massdb-package.sh 拒绝空白 ARCH 与通配符 ARCH=*" '[ "$r1" = 1 ] && [ "$r2" = 1 ] && grep -q "不支持的 ARCH: \*" <<<"$out2"'
+
 # ---- 11. 真实 weed：toml 从角色 conf 目录读取，SIGTERM 停止 ----
 # weed 读到语法错误的 toml 会 Fatal 退出并报出文件路径，以此确认读的是哪个目录。
 if [ -n "${REAL_WEED:-}" ]; then

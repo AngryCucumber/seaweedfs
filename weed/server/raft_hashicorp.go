@@ -5,6 +5,7 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/hashicorp/raft"
 	boltdb "github.com/hashicorp/raft-boltdb/v2"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/license"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"google.golang.org/grpc"
@@ -109,27 +111,51 @@ func (s *RaftServer) updatePeers() {
 		}
 		existsPeerName[string(server.ID)] = true
 	}
-	// Remove obsolete non-leader peers before adding new ones so replacing a
-	// master when already at max_master_nodes does not trip the node quota.
+	// Rolling peer replacement: add new peers BEFORE removing obsolete peers
+	// so unreachable replacement peers never collapse an HA quorum. Only if
+	// adding a peer hits max_master_nodes do we remove one obsolete peer first
+	// and retry; remaining obsolete peers are removed only once all additions
+	// succeed.
+	var toRemove []string
 	for peer := range existsPeerName {
 		if _, found := s.peers[peer]; !found {
-			glog.V(0).Infof("removing old peer: %s", peer)
-			remove(peer)
+			toRemove = append(toRemove, peer)
 		}
 	}
+	sort.Strings(toRemove)
+
+	allAdded := true
 	for _, peer := range s.peers {
 		peerName := string(peer)
 		if peerName == peerLeader || existsPeerName[peerName] {
 			continue
 		}
 		glog.V(0).Infof("adding new peer: %s", peerName)
-		if err := s.license.JoinMaster(ctx, peerName, peer.ToGrpcAddress(), true); err != nil {
+		err := s.license.JoinMaster(ctx, peerName, peer.ToGrpcAddress(), true)
+		var le *license.Error
+		if errors.As(err, &le) && le.Code == license.CodeNodeLimitExceeded && len(toRemove) > 0 {
+			obsolete := toRemove[0]
+			toRemove = toRemove[1:]
+			glog.V(0).Infof("removing old peer %s to free master slot for %s", obsolete, peerName)
+			remove(obsolete)
+			err = s.license.JoinMaster(ctx, peerName, peer.ToGrpcAddress(), true)
+		}
+		if err != nil {
 			glog.Warningf("adding raft peer %s: %v", peerName, err)
+			allAdded = false
 		}
 	}
-	if _, found := s.peers[peerLeader]; !found {
-		glog.V(0).Infof("removing old leader peer: %s", peerLeader)
-		remove(peerLeader)
+	if allAdded {
+		for _, peer := range toRemove {
+			glog.V(0).Infof("removing old peer: %s", peer)
+			remove(peer)
+		}
+	}
+	if allAdded {
+		if _, found := s.peers[peerLeader]; !found {
+			glog.V(0).Infof("removing old leader peer: %s", peerLeader)
+			remove(peerLeader)
+		}
 	}
 }
 

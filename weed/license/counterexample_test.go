@@ -946,3 +946,87 @@ func TestRegression_P1_NodeApplyCacheNeverOverwrittenOutOfOrder(t *testing.T) {
 		t.Fatal("P1-REM-5 regression: stale cluster A valid cert overwrote cluster B in license-cache.json")
 	}
 }
+
+// TestRegression_P2_LicenseEdgeCases covers the remaining license P2/P3 items:
+//   - WaitReconciled never returns nil on a follower / unreconciled node
+//   - pushPending pushes empty ledger snapshots so recovered followers clear ghost nodes
+//   - Node.Apply with MasterDenyReason=NODE_REJECTED clears InternalReadKey
+//   - Manager.Status handles nil TrustStore without panicking
+//   - ApplySync fast path rejects empty ClusterID with non-empty Newest
+func TestRegression_P2_LicenseEdgeCases(t *testing.T) {
+	// 1. Node.Apply(NODE_REJECTED) clears InternalReadKey.
+	trust := testTrust(t)
+	n := NewNode(trust, "")
+	key := newInternalKey()
+	n.Apply(&Update{ClusterID: testDeployment, InternalReadKey: key, MasterNowUnixMs: t2026 * 1000})
+	if got := n.InternalKey(); len(got) != InternalKeySize {
+		t.Fatalf("precondition: expected InternalKey, got len=%d", len(got))
+	}
+	n.Apply(&Update{ClusterID: testDeployment, InternalReadKey: key, MasterDenyReason: string(ReasonNodeRejected), MasterNowUnixMs: t2026 * 1000})
+	if got := n.InternalKey(); got != nil {
+		t.Fatalf("P2 regression: Node.Apply(NODE_REJECTED) retained InternalReadKey")
+	}
+
+	// 2. Manager.Status with nil TrustStore must not panic.
+	mNilTrust, err := NewManager(ManagerOption{Self: "m1", Raft: &fakeRaft{c: newFakeCluster(t, "m1"), self: "m1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := mNilTrust.Status(); st.TrustRoot != "production" {
+		t.Fatalf("expected TrustRoot=production for nil Trust, got %q", st.TrustRoot)
+	}
+
+	// 3. pushPending pushes empty ledger snapshots to clear ghost entries on a recovered follower.
+	c := newFakeCluster(t, "m1", "m2")
+	c.startAll()
+	term := c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.m("m1").AdmitNode(NodeVolumeServer, "ghost:8080", "g1"); err != nil {
+		t.Fatal(err)
+	}
+	c.m("m1").replicateLedger(term)
+	// Wait briefly for ghost:8080 to replicate to m2.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && len(c.m("m2").Ledger().Entries) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(c.m("m2").Ledger().Entries) != 1 {
+		t.Fatalf("precondition: expected 1 ledger entry on m2, got %d", len(c.m("m2").Ledger().Entries))
+	}
+	// Now disconnect and release ghost:8080 on m1 while m2 is temporarily down.
+	c.setDown(true, "m2")
+	c.m("m1").DisconnectNode(NodeVolumeServer, "ghost:8080")
+	if err := c.m("m1").ReleaseNode("ghost:8080"); err != nil {
+		t.Fatal(err)
+	}
+	// Advance m1's ledger snapshot to empty entries at a higher LedgerVersion.
+	_ = c.m("m1").Ledger()
+	c.setDown(false, "m2")
+	c.m("m1").mu.Lock()
+	c.m("m1").lastPush = time.Time{}
+	c.m("m1").mu.Unlock()
+	c.m("m1").pushPending(term)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && len(c.m("m2").Ledger().Entries) != 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(c.m("m2").Ledger().Entries) != 0 {
+		t.Fatalf("P2 regression: pushPending skipped empty ledger sync, leaving %d ghost entries on m2", len(c.m("m2").Ledger().Entries))
+	}
+
+	// 4. WaitReconciled must respect context deadline on a follower (never return nil).
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := c.m("m2").WaitReconciled(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WaitReconciled on follower returned %v, want DeadlineExceeded", err)
+	}
+
+	// 5. ApplySync fast path rejects ClusterID="" with non-empty Newest.
+	stBad := c.m("m1").State()
+	stBad.ClusterID = ""
+	if _, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: term}, stBad); err == nil {
+		t.Fatal("P2 regression: ApplySync accepted empty ClusterID with non-empty Newest")
+	}
+}

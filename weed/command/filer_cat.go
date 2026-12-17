@@ -84,21 +84,31 @@ func runFilerCat(cmd *Command, args []string) bool {
 
 	dir, name := util.FullPath(urlPath).DirAndName()
 
-	var tmpFile *os.File
+	var outFile *os.File
 	var tmpPath string
 	openWriter := func() (io.Writer, error) {
 		if *filerCat.output == "" {
 			return os.Stdout, nil
 		}
-		if tmpFile != nil {
-			return tmpFile, nil
+		if outFile != nil {
+			return outFile, nil
 		}
 		fmt.Printf("saving %s to %s\n", filerSource, *filerCat.output)
+		if fi, statErr := os.Stat(*filerCat.output); statErr == nil && !fi.Mode().IsRegular() {
+			// Non-regular targets (e.g. /dev/null or FIFOs) are opened directly
+			// without sibling temp files or os.Rename.
+			f, err := os.OpenFile(*filerCat.output, os.O_WRONLY, 0)
+			if err != nil {
+				return nil, fmt.Errorf("open output %s: %w", *filerCat.output, err)
+			}
+			outFile = f
+			return f, nil
+		}
 		f, err := os.CreateTemp(filepath.Dir(*filerCat.output), ".filer-cat-*.tmp")
 		if err != nil {
 			return nil, fmt.Errorf("open temp file for %s: %w", *filerCat.output, err)
 		}
-		tmpFile = f
+		outFile = f
 		tmpPath = f.Name()
 		return f, nil
 	}
@@ -131,20 +141,22 @@ func runFilerCat(cmd *Command, args []string) bool {
 		return filer.StreamContent(&filerCat, writer, respLookupEntry.Entry.GetChunks(), 0, int64(filer.FileSize(respLookupEntry.Entry)))
 
 	})
-	if tmpFile != nil {
-		closeErr := tmpFile.Close()
+	if outFile != nil {
+		closeErr := outFile.Close()
 		if err == nil {
 			err = closeErr
 		}
-		if err == nil {
-			if chmodErr := os.Chmod(tmpPath, 0644); chmodErr == nil {
-				err = os.Rename(tmpPath, *filerCat.output)
-			} else {
-				err = chmodErr
+		if tmpPath != "" {
+			if err == nil {
+				if chmodErr := os.Chmod(tmpPath, 0644); chmodErr == nil {
+					err = os.Rename(tmpPath, *filerCat.output)
+				} else {
+					err = chmodErr
+				}
 			}
-		}
-		if err != nil {
-			_ = os.Remove(tmpPath)
+			if err != nil {
+				_ = os.Remove(tmpPath)
+			}
 		}
 	}
 	if err != nil {

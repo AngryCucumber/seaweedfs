@@ -115,12 +115,17 @@ func (n *Node) Apply(u *Update) {
 		n.clock.anchor(u.MasterNowUnixMs)
 	}
 	now := n.clock.tick()
-	n.guard.setKey(u.InternalReadKey)
+	mDeny := Reason(u.MasterDenyReason)
+	if mDeny == ReasonNodeRejected {
+		n.guard.setKey(nil)
+	} else {
+		n.guard.setKey(u.InternalReadKey)
+	}
 
 	changed := !n.received
 	n.received = true
 	n.rejected = false
-	n.masterDeny = Reason(u.MasterDenyReason)
+	n.masterDeny = mDeny
 	if u.ClusterID != "" && u.ClusterID != n.clusterID {
 		if n.certs.Newest != nil && n.certs.Newest.Claims.DeploymentID != u.ClusterID {
 			glog.Warningf("license: drop certificates of deployment %s, master reports %s", n.certs.Newest.Claims.DeploymentID, u.ClusterID)

@@ -168,8 +168,13 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 		return err
 	}
 
-	// Re-verify leadership/term before committing to memory.
+	// Re-verify leadership/term before committing to memory. If we stepped down
+	// after writing sf, invalidate diskRev so isDurableLocked() reports false
+	// and subsequent follower syncs rewrite disk to match memory.
 	if !m.raft.IsLeader() || m.raft.Term() != term {
+		m.mu.Lock()
+		m.diskRev = 0
+		m.mu.Unlock()
 		m.persistMu.Unlock()
 		return errorf(CodeNotLeader, "lost leadership before committing reconcile for term %d", term)
 	}
@@ -551,7 +556,7 @@ func (m *Manager) pushPending(term uint64) {
 	durable := m.diskRev == m.rev
 	st, rev := m.stateLocked(), m.rev
 	var ledPtr *LedgerSnapshot
-	if m.ledgerVer.Term > 0 && len(m.ledger.entries) > 0 {
+	if m.ledgerVer.Term > 0 {
 		snap := m.snapshotLedgerLocked()
 		ledPtr = &snap
 	}

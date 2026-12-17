@@ -71,19 +71,35 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			commandEnv.option.FilerAddress.ToHttpAddress(), t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second())
 	}
 
-	// Write to a sibling temp file and atomically rename on success so a
-	// failed or license-hidden dump never clobbers an existing -o backup file.
-	dst, openErr := os.CreateTemp(filepath.Dir(fileName), ".fs-meta-save-*.tmp")
-	if openErr != nil {
-		return fmt.Errorf("failed to create temp file for %s: %v", fileName, openErr)
+	// For regular files (or paths not yet created), write to a sibling temp
+	// file and atomically rename on success so a failed/hidden dump never
+	// clobbers an existing -o backup. Non-regular targets (e.g. /dev/null or
+	// FIFOs) are opened directly without temp files or rename.
+	useTemp := true
+	if fi, statErr := os.Stat(fileName); statErr == nil && !fi.Mode().IsRegular() {
+		useTemp = false
 	}
-	tmpFileName := dst.Name()
-	keepTmp := false
+	var dst *os.File
+	var tmpFileName string
+	var openErr error
+	if useTemp {
+		dst, openErr = os.CreateTemp(filepath.Dir(fileName), ".fs-meta-save-*.tmp")
+		if openErr != nil {
+			return fmt.Errorf("failed to create temp file for %s: %v", fileName, openErr)
+		}
+		tmpFileName = dst.Name()
+	} else {
+		dst, openErr = os.OpenFile(fileName, os.O_WRONLY, 0)
+		if openErr != nil {
+			return fmt.Errorf("failed to open output %s: %v", fileName, openErr)
+		}
+	}
+	keepTmp := !useTemp
 	defer func() {
 		if dst != nil {
 			_ = dst.Close()
 		}
-		if !keepTmp {
+		if !keepTmp && tmpFileName != "" {
 			_ = os.Remove(tmpFileName)
 		}
 	}()
@@ -139,13 +155,15 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			return closeErr
 		}
 		dst = nil
-		if chmodErr := os.Chmod(tmpFileName, 0644); chmodErr != nil {
-			return chmodErr
+		if useTemp {
+			if chmodErr := os.Chmod(tmpFileName, 0644); chmodErr != nil {
+				return chmodErr
+			}
+			if renameErr := os.Rename(tmpFileName, fileName); renameErr != nil {
+				return renameErr
+			}
+			keepTmp = true
 		}
-		if renameErr := os.Rename(tmpFileName, fileName); renameErr != nil {
-			return renameErr
-		}
-		keepTmp = true
 		fmt.Fprintf(writer, "meta data for http://%s%s is saved to %s\n", commandEnv.option.FilerAddress.ToHttpAddress(), path, fileName)
 	}
 

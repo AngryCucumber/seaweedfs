@@ -193,7 +193,7 @@ func checkBinary(args []string) error {
 	if info.Trust == "" || !bytes.Contains(binary, []byte(info.Trust)) {
 		return fmt.Errorf("the %s trust recorded in %s is not in %s", info.TrustEncoding, args[1], args[0])
 	}
-	if !bytes.Contains(binary, []byte(info.Commit)) || !bytes.Contains(binary, []byte("github.com/seaweedfs/seaweedfs/weed")) {
+	if info.Commit == "" || !bytes.Contains(binary, []byte(info.Commit)) || !bytes.Contains(binary, []byte("github.com/seaweedfs/seaweedfs/weed")) {
 		return fmt.Errorf("%s does not carry commit %s", args[0], info.Commit)
 	}
 	return nil
