@@ -169,11 +169,26 @@ massdb_oss_proc_args() {
 	[ ${#PROC_ARGS[@]} -gt 0 ]
 }
 
+massdb_oss_is_global_flag() {
+	local flag_name=$1
+	case $flag_name in
+	-*)
+		flag_name=${flag_name#-}
+		flag_name=${flag_name#-}
+		flag_name=${flag_name%%=*}
+		case $WEED_GLOBAL_KEYS in
+		*" $flag_name "*) return 0 ;;
+		esac
+		;;
+	esac
+	return 1
+}
+
 # 进程是本角色的 oss：可执行文件名为 oss，第一个不以 - 开头的参数是本角色子命令。
 # 用于识别 pid 被别的进程复用的残留 pid 文件。无 /proc 时先用 ps -o comm= 校验
-# 可执行文件名（兼容安装路径与参数里含空格的场景）。
+# 可执行文件名，再按词法定位真实子命令（兼容安装路径或参数里含空格及其他角色名）。
 massdb_oss_is_ours() {
-	local word comm args rest
+	local word comm args rest i next tokens=()
 	if [ -r "/proc/$1/cmdline" ]; then
 		massdb_oss_proc_args "$1" || return 1
 		case ${PROC_ARGS[0]} in
@@ -196,10 +211,44 @@ massdb_oss_is_ours() {
 	*) return 1 ;;
 	esac
 	args=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 1
-	rest=${args#"$comm"}
-	case " $rest " in
-	*" $ROLE "*) return 0 ;;
-	esac
+	if [ "$args" = "$comm" ]; then
+		rest=""
+	elif [ "${args#"$comm "}" != "$args" ]; then
+		rest=${args#"$comm "}
+	elif [ "${args#*"/oss "}" != "$args" ]; then
+		rest=${args#*"/oss "}
+	elif [ "${args#"oss "}" != "$args" ]; then
+		rest=${args#"oss "}
+	else
+		return 1
+	fi
+	read -r -a tokens <<<"$rest"
+	for ((i = 0; i < ${#tokens[@]}; i++)); do
+		word=${tokens[i]}
+		case $word in
+		-*) continue ;;
+		esac
+		next=""
+		if [ $((i + 1)) -lt ${#tokens[@]} ]; then
+			next=${tokens[i + 1]}
+		fi
+		# 若后续紧跟非 - 参数（空格路径的中间片段）或全局参数（必须位于子命令之前），
+		# 说明当前词仍在某个全局参数值内部，跳过继续扫描。
+		if [ -n "$next" ]; then
+			case $next in
+			-*)
+				if massdb_oss_is_global_flag "$next"; then
+					continue
+				fi
+				;;
+			*)
+				continue
+				;;
+			esac
+		fi
+		[ "$word" = "$ROLE" ]
+		return
+	done
 	return 1
 }
 
@@ -227,23 +276,58 @@ massdb_oss_write_pid() {
 massdb_oss_rm_pid_if() {
 	local cur
 	cur=$(massdb_oss_pid_from_file 2>/dev/null) || return 0
-	[ "$cur" = "$1" ] && rm -f "$PID_FILE"
+	if [ "$cur" = "$1" ]; then
+		rm -f "$PID_FILE"
+	fi
+	return 0
+}
+
+MASSDB_OSS_LOCK_HELD=0
+
+massdb_oss_write_lock_pid() {
+	local tmp="$LOCK_DIR/.pid.$$"
+	if echo "$$" >"$tmp" 2>/dev/null && mv -f "$tmp" "$LOCK_DIR/pid" 2>/dev/null; then
+		return 0
+	fi
+	rm -f "$tmp" 2>/dev/null || true
+	return 1
 }
 
 massdb_oss_lock() {
-	local holder
+	local holder reclaim_dir="${LOCK_DIR}.reclaim" grace="${LOCK_EMPTY_GRACE_SECONDS:-2}" waited=0
 	if mkdir "$LOCK_DIR" 2>/dev/null; then
-		echo "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
+		massdb_oss_write_lock_pid || true
+		MASSDB_OSS_LOCK_HELD=1
 		return 0
 	fi
 	holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
 	holder=$(massdb_oss_trim "$holder")
-	if [ -n "$holder" ] && ! massdb_oss_alive "$holder"; then
-		rm -rf "$LOCK_DIR"
-		if mkdir "$LOCK_DIR" 2>/dev/null; then
-			echo "$$" >"$LOCK_DIR/pid" 2>/dev/null || true
-			return 0
+	# 刚创建锁目录的活进程尚未 mv pid 文件时短暂等待，避免误判为空锁目录；
+	# 若等待满 grace 秒仍无 pid 文件（如持有者在 mkdir 后被 SIGKILL），按陈旧空锁回收。
+	while [ -z "$holder" ] && [ -d "$LOCK_DIR" ] && [ "$waited" -lt $((grace * 10)) ]; do
+		sleep 0.1
+		waited=$((waited + 1))
+		holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+		holder=$(massdb_oss_trim "$holder")
+	done
+	if [ -n "$holder" ] && massdb_oss_alive "$holder"; then
+		massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}，pid ${holder}）"
+		return 1
+	fi
+	# 用独立的原子回收门控目录串行化陈旧锁清理，彻底消除多进程并发 rm -rf 的 TOCTOU 竞态。
+	if mkdir "$reclaim_dir" 2>/dev/null; then
+		holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+		holder=$(massdb_oss_trim "$holder")
+		if [ -z "$holder" ] || ! massdb_oss_alive "$holder"; then
+			rm -rf "$LOCK_DIR"
+			if mkdir "$LOCK_DIR" 2>/dev/null; then
+				massdb_oss_write_lock_pid || true
+				MASSDB_OSS_LOCK_HELD=1
+				rmdir "$reclaim_dir" 2>/dev/null || true
+				return 0
+			fi
 		fi
+		rmdir "$reclaim_dir" 2>/dev/null || true
 	fi
 	massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}）"
 	return 1
@@ -251,10 +335,13 @@ massdb_oss_lock() {
 
 massdb_oss_unlock() {
 	local holder
+	[ "${MASSDB_OSS_LOCK_HELD:-0}" = 1 ] || return 0
+	MASSDB_OSS_LOCK_HELD=0
 	holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
 	holder=$(massdb_oss_trim "$holder")
-	if [ "$holder" = "$$" ] || [ -z "$holder" ]; then
-		rm -rf "$LOCK_DIR"
+	if [ "$holder" = "$$" ]; then
+		rm -f "$LOCK_DIR/pid" 2>/dev/null || true
+		rmdir "$LOCK_DIR" 2>/dev/null || true
 	fi
 }
 

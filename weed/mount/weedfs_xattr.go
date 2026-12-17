@@ -40,9 +40,14 @@ func (wfs *WFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr str
 		return 0, fuse.EINVAL
 	}
 
-	_, _, entry, status := wfs.maybeReadEntry(header.NodeId)
+	_, fh, entry, status := wfs.maybeReadEntry(header.NodeId)
 	if status != fuse.OK {
 		return 0, status
+	}
+	if fh != nil {
+		fh.entryLock.RLock()
+		defer fh.entryLock.RUnlock()
+		entry = fh.GetEntry().GetEntry()
 	}
 	if entry == nil {
 		return 0, fuse.ENOENT
@@ -156,9 +161,14 @@ func (wfs *WFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []
 		return 0, fuse.Status(syscall.ENOTSUP)
 	}
 
-	_, _, entry, status := wfs.maybeReadEntry(header.NodeId)
+	_, fh, entry, status := wfs.maybeReadEntry(header.NodeId)
 	if status != fuse.OK {
 		return 0, status
+	}
+	if fh != nil {
+		fh.entryLock.RLock()
+		defer fh.entryLock.RUnlock()
+		entry = fh.GetEntry().GetEntry()
 	}
 	if entry == nil {
 		return 0, fuse.ENOENT
@@ -207,20 +217,28 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 		if err := fh.hiddenFlushError(); err != nil {
 			return fuse.EIO
 		}
-		fh.entryLock.Lock()
+		fh.entryLock.RLock()
 		entry = fh.GetEntry().GetEntry()
 		if entry == nil || entry.Extended == nil {
-			fh.entryLock.Unlock()
+			fh.entryLock.RUnlock()
 			return fuse.ENOATTR
 		}
 		if _, found := entry.Extended[XATTR_PREFIX+attr]; !found {
-			fh.entryLock.Unlock()
+			fh.entryLock.RUnlock()
 			return fuse.ENOATTR
 		}
-		delete(entry.Extended, XATTR_PREFIX+attr)
 		cloned := proto.Clone(entry).(*filer_pb.Entry)
+		fh.entryLock.RUnlock()
+		delete(cloned.Extended, XATTR_PREFIX+attr)
+		if st := wfs.saveEntry(path, cloned); st != fuse.OK {
+			return st
+		}
+		fh.entryLock.Lock()
+		if cur := fh.GetEntry().GetEntry(); cur != nil && cur.Extended != nil {
+			delete(cur.Extended, XATTR_PREFIX+attr)
+		}
 		fh.entryLock.Unlock()
-		return wfs.saveEntry(path, cloned)
+		return fuse.OK
 	}
 
 	if entry.Extended == nil {
@@ -232,7 +250,8 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 		return fuse.ENOATTR
 	}
 
-	delete(entry.Extended, XATTR_PREFIX+attr)
+	cloned := proto.Clone(entry).(*filer_pb.Entry)
+	delete(cloned.Extended, XATTR_PREFIX+attr)
 
-	return wfs.saveEntry(path, entry)
+	return wfs.saveEntry(path, cloned)
 }

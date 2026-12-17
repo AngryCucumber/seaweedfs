@@ -70,38 +70,64 @@ func (localsink *LocalSink) DeleteEntry(key string, isDirectory, deleteIncludeCh
 	return nil
 }
 
+type atomicLocalFile struct {
+	ctx     context.Context
+	file    *os.File
+	tmpPath string
+	dstPath string
+}
+
+func (a *atomicLocalFile) Write(p []byte) (int, error) {
+	return a.file.Write(p)
+}
+
+func (a *atomicLocalFile) Close() error {
+	closeErr := a.file.Close()
+	if a.ctx.Err() != nil || closeErr != nil {
+		_ = os.Remove(a.tmpPath)
+		return closeErr
+	}
+	if err := os.Rename(a.tmpPath, a.dstPath); err != nil {
+		_ = os.Remove(a.tmpPath)
+		return err
+	}
+	return nil
+}
+
 func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
 	if entry.IsDirectory || localsink.isMultiPartEntry(key) {
 		return nil
 	}
 	glog.V(4).Infof("Create Entry key: %s", key)
 
-	dir := filepath.Dir(key)
+	dstPath := util.ToShortFileName(key)
+	dir := filepath.Dir(dstPath)
 	mode := os.FileMode(entry.Attributes.FileMode)
-	return repl_util.StreamEntryToWriter(entry, localsink.filerSource, func(_ context.Context) (io.WriteCloser, error) {
+	return repl_util.StreamEntryToWriter(entry, localsink.filerSource, func(ctx context.Context) (io.WriteCloser, error) {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			glog.V(4).Infof("Create Directory key: %s", dir)
 			if err = os.MkdirAll(dir, 0755); err != nil {
 				return nil, err
 			}
 		}
-		f, err := os.OpenFile(util.ToShortFileName(key), os.O_RDWR|os.O_CREATE|os.O_TRUNC, mode)
+		tmp, err := os.CreateTemp(dir, ".seaweedfs-localsink-*")
 		if err != nil {
 			return nil, err
 		}
-		fi, err := f.Stat()
-		if err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		if fi.Mode() != mode {
-			glog.V(4).Infof("Modify file mode: %o -> %o", fi.Mode(), mode)
-			if err := f.Chmod(mode); err != nil {
-				_ = f.Close()
+		tmpPath := tmp.Name()
+		if mode != 0 {
+			if err := tmp.Chmod(mode); err != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
 				return nil, err
 			}
 		}
-		return f, nil
+		return &atomicLocalFile{
+			ctx:     ctx,
+			file:    tmp,
+			tmpPath: tmpPath,
+			dstPath: dstPath,
+		}, nil
 	})
 }
 

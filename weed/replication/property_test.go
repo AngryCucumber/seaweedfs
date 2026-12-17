@@ -293,3 +293,174 @@ func TestRegression_P0_StreamEntryToWriterAbortsOnCorruptTruncatedGzip(t *testin
 	runCase("1-replica-corrupt", []string{badHost})
 	runCase("2-replica-corrupt-then-good", []string{badHost, goodHost})
 }
+
+type stubUpdateTargetFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	existing *filer_pb.Entry
+}
+
+func (s *stubUpdateTargetFiler) LookupDirectoryEntry(context.Context, *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	return &filer_pb.LookupDirectoryEntryResponse{Entry: s.existing}, nil
+}
+
+func (s *stubUpdateTargetFiler) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+// TestRegression_P1_FilerSinkNilFilerSourceDoesNotPanic covers P1-REG-10:
+// FilerSink.UpdateEntry must not panic when fs.filerSource == nil.
+func TestRegression_P1_FilerSinkNilFilerSourceDoesNotPanic(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing := &filer_pb.Entry{
+		Name:       "doc.txt",
+		Content:    []byte("v1"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 2, Mtime: 10},
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubUpdateTargetFiler{existing: existing})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	fsink := &filersink.FilerSink{}
+	if err := fsink.DoInitialize("", lis.Addr().String(), "/dst", "", "", 0, "", grpc.WithTransportCredentials(insecure.NewCredentials()), false); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately leave fsink.filerSource == nil!
+	newEntry := &filer_pb.Entry{
+		Name:       "doc.txt",
+		Content:    []byte("v2"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 2, Mtime: 20},
+	}
+	if _, err := fsink.UpdateEntry("/dst/doc.txt", existing, "/dst", newEntry, false, nil); err != nil {
+		t.Fatalf("P1-REG-10 regression: FilerSink.UpdateEntry with nil filerSource failed: %v", err)
+	}
+}
+
+// TestRegression_P1_CopyFromChunkViewsPreservesFirstWriteErrOver64KiB covers P1-REM-13:
+// On a >64 KiB chunk (multiple ReadUrlAsStream callbacks), if the first writeFunc
+// call returns an error and the second returns nil, CopyFromChunkViews must return
+// the first error rather than overwriting it with nil.
+func TestRegression_P1_CopyFromChunkViewsPreservesFirstWriteErrOver64KiB(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	payload := bytes.Repeat([]byte("A"), 128*1024) // 128 KiB (> 64 KiB buffer)
+	volSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer volSrv.Close()
+	volHost := strings.TrimPrefix(volSrv.URL, "http://")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &multiReplicaLookupFiler{hosts: []string{volHost}})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	src := &source.FilerSource{}
+	if err := src.DoInitialize("", lis.Addr().String(), "/", false); err != nil {
+		t.Fatal(err)
+	}
+	entry := &filer_pb.Entry{
+		Name:       "big.bin",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(payload))},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01020304", Offset: 0, Size: uint64(len(payload))}},
+	}
+
+	injected := errors.New("disk full on first 64KiB write")
+	var calls int
+	err = repl_util.StreamEntryToWriter(entry, src, func(ctx context.Context) (io.WriteCloser, error) {
+		return &failFirstWriteCloser{failErr: injected, calls: &calls}, nil
+	})
+	if !errors.Is(err, injected) {
+		t.Fatalf("P1-REM-13 regression: StreamEntryToWriter lost first writeErr on >64KiB chunk: got %v (want %v)", err, injected)
+	}
+}
+
+type failFirstWriteCloser struct {
+	failErr error
+	calls   *int
+}
+
+func (w *failFirstWriteCloser) Write(p []byte) (int, error) {
+	*w.calls++
+	if *w.calls == 1 {
+		return 0, w.failErr
+	}
+	return len(p), nil
+}
+func (w *failFirstWriteCloser) Close() error { return nil }
+
+// TestRegression_P1_LocalSinkMultiChunkDeniedPreservesExistingFile covers P1-REM-14:
+// When chunk 0 succeeds and chunk 1 fails with ErrLicenseDenied, LocalSink must
+// NOT overwrite or truncate a pre-existing backup file on disk, and must clean up
+// any staging temp file.
+func TestRegression_P1_LocalSinkMultiChunkDeniedPreservesExistingFile(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	volSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "3,00000001") {
+			_, _ = w.Write([]byte("chunk0-data-0000"))
+			return
+		}
+		w.Header().Set(license.ReasonHeader, string(license.ReasonExpired))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer volSrv.Close()
+	volHost := strings.TrimPrefix(volSrv.URL, "http://")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &multiReplicaLookupFiler{hosts: []string{volHost}})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	src := &source.FilerSource{}
+	if err := src.DoInitialize("", lis.Addr().String(), "/", false); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "backup.bin")
+	if err := os.WriteFile(target, []byte("precious-existing-backup"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	ls := &localsink.LocalSink{Dir: dir}
+	ls.SetSourceFiler(src)
+	entry := &filer_pb.Entry{
+		Name:       "backup.bin",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 32},
+		Chunks: []*filer_pb.FileChunk{
+			{FileId: "3,00000001", Offset: 0, Size: 16},
+			{FileId: "3,00000002", Offset: 16, Size: 16},
+		},
+	}
+
+	err = ls.CreateEntry(target, entry, nil)
+	if !errors.Is(err, util_http.ErrLicenseDenied) {
+		t.Fatalf("expected ErrLicenseDenied on chunk 1, got %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "precious-existing-backup" {
+		t.Fatalf("P1-REM-14 regression: LocalSink destroyed pre-existing backup file on chunk-1 denial: got %q", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("P1-REM-14 regression: orphan staging files left in %s: %d entries", dir, len(entries))
+	}
+}

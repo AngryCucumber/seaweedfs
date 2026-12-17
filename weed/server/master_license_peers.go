@@ -38,9 +38,8 @@ const (
 // connect from the address of a raft member, a -peers master, or an address
 // in master.license.peer_ips (plan 1.3). It does not depend on gRPC TLS.
 type licensePeerGuard struct {
-	static    []string       // hosts of this master and its -peers
-	staticIPs []netip.Addr   // pre-parsed IP literals from static (0-alloc fast path)
-	extra     []netip.Prefix // master.license.peer_ips
+	static []string       // hosts of this master and its -peers (used before Raft membership is ready)
+	extra  []netip.Prefix // master.license.peer_ips
 
 	mu          sync.Mutex
 	resolved    map[string]resolvedHost
@@ -66,15 +65,8 @@ func newLicensePeerGuard(self pb.ServerAddress, peers map[string]pb.ServerAddres
 	}
 	addStatic := func(raw string) {
 		h := licensePeerHost(raw)
-		g.static = append(g.static, h)
-		if addr, err := netip.ParseAddr(h); err == nil {
-			addr = addr.Unmap()
-			for _, existing := range g.staticIPs {
-				if existing == addr {
-					return
-				}
-			}
-			g.staticIPs = append(g.staticIPs, addr)
+		if h != "" {
+			g.static = append(g.static, h)
 		}
 	}
 	addStatic(string(self))
@@ -95,6 +87,9 @@ func newLicensePeerGuard(self pb.ServerAddress, peers map[string]pb.ServerAddres
 		if err != nil {
 			glog.Fatalf("license: master.license.peer_ips: %q is not an IP or CIDR", s)
 		}
+		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+		}
 		g.extra = append(g.extra, pfx.Masked())
 	}
 	return g
@@ -106,27 +101,31 @@ var licensePeerLookupIP = func(ctx context.Context, host string) ([]net.IP, erro
 }
 
 // licensePeerHost returns the host of a master address or raft server id,
-// which may carry a gRPC port as host:port.grpcPort.
+// which may carry a gRPC port as host:port.grpcPort or bracketed IPv6.
 func licensePeerHost(addr string) string {
-	host, _, err := net.SplitHostPort(pb.ServerAddress(addr).ToHttpAddress())
-	if err != nil {
-		return addr
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		return host
 	}
-	return host
+	return strings.TrimPrefix(strings.TrimSuffix(addr, "]"), "[")
 }
 
 // checkLicensePeer returns PermissionDenied unless the caller is a master
-// of this cluster.
+// of this cluster. Once Raft membership is available, only active Raft
+// voters/nonvoters (plus explicit master.license.peer_ips) are accepted so
+// a removed master loses access immediately.
 func (ms *MasterServer) checkLicensePeer(ctx context.Context) error {
 	ip := licenseCallerIP(ctx)
-	hosts := append([]string(nil), ms.licensePeers.static...)
-	if m, err := (masterRaft{ms}).Membership(); err == nil {
+	var hosts []string
+	if m, err := (masterRaft{ms}).Membership(); err == nil && (len(m.Voters) > 0 || len(m.Nonvoters) > 0) {
 		for _, id := range m.Voters {
 			hosts = append(hosts, licensePeerHost(m.Addr(id)))
 		}
 		for _, id := range m.Nonvoters {
 			hosts = append(hosts, licensePeerHost(m.Addr(id)))
 		}
+	} else {
+		hosts = append(hosts, ms.licensePeers.static...)
 	}
 	if ip != nil && ms.licensePeers.allows(ctx, ip, hosts) {
 		return nil
@@ -162,11 +161,6 @@ func (g *licensePeerGuard) allows(ctx context.Context, ip net.IP, hosts []string
 	caller = caller.Unmap()
 	for _, n := range g.extra {
 		if n.Contains(caller) {
-			return true
-		}
-	}
-	for _, hip := range g.staticIPs {
-		if hip == caller {
 			return true
 		}
 	}

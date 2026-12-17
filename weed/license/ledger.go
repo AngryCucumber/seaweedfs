@@ -204,6 +204,18 @@ func (l *Ledger) markOnline(t NodeType, addr string, now int64) {
 // Usage returns total entries (online + grace) per node type in O(1).
 func (l *Ledger) Usage() Usage { return l.usage }
 
+// UsageAt returns the usage of entries that are either online or still within
+// their grace period at now, without mutating the ledger.
+func (l *Ledger) UsageAt(now int64) Usage {
+	var u Usage
+	for _, e := range l.entries {
+		if e.Online || now-e.LastSeen < LedgerGraceSeconds {
+			u.add(e.Type, 1)
+		}
+	}
+	return u
+}
+
 // OnlineUsage returns online entries per node type in O(1).
 func (l *Ledger) OnlineUsage() Usage { return l.online }
 

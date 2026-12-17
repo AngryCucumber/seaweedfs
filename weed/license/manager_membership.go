@@ -281,6 +281,12 @@ func (m *Manager) AdmitNode(t NodeType, addr, instance string) error {
 	key := ledgerKey{t, addr}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.raft.IsLeader() {
+		return errorf(CodeNotLeader, "leader is %q", m.raft.Leader())
+	}
+	if m.reconciled.Load() != m.raft.Term()+1 {
+		return &Error{Code: CodeReconciling}
+	}
 	if m.conns[key] > 0 && m.connInstance[key] != instance {
 		err := errorf(CodeNodeLimitExceeded, "%s %s is registered by another running instance", t, addr)
 		m.logRejectLocked(t, addr, err)
@@ -344,6 +350,12 @@ func (m *Manager) ReleaseNode(addr string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.raft.IsLeader() {
+		return errorf(CodeNotLeader, "leader is %q", m.raft.Leader())
+	}
+	if m.reconciled.Load() != m.raft.Term()+1 {
+		return &Error{Code: CodeReconciling}
+	}
 	var matched []NodeType
 	for _, t := range []NodeType{NodeVolumeServer, NodeFiler} {
 		if e, ok := m.ledger.entries[ledgerKey{t, addr}]; ok {

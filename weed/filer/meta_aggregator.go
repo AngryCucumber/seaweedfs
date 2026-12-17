@@ -92,7 +92,11 @@ func (ma *MetaAggregator) loopSubscribeToOneFiler(f *Filer, self pb.ServerAddres
 			}
 			glog.V(errLvl).Infof("subscribing remote %s meta change: %v", peer, err)
 		}
-		if lastTsNs < nextLastTsNs {
+		if errors.Is(err, filer_pb.ErrContentHidden) {
+			// Preserve rollback below lastTsNs so same-ns or out-of-order
+			// hidden events are replayed on reconnect instead of skipped.
+			lastTsNs = nextLastTsNs
+		} else if lastTsNs < nextLastTsNs {
 			lastTsNs = nextLastTsNs
 		}
 		time.Sleep(1733 * time.Millisecond)
@@ -211,12 +215,15 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			if err := processEventFn(resp); err != nil {
 				glog.V(0).Infof("SubscribeLocalMetadata process %v: %v", resp, err)
 				// SubscribeLocalMetadata replays events strictly after SinceNs
-				// (e.TsNs > SinceNs). If a second event sharing the exact same
-				// nanosecond as the previously committed event fails with
-				// ErrContentHidden, step back by 1 ns so resubscribing replays
-				// it instead of permanently skipping it.
-				if errors.Is(err, filer_pb.ErrContentHidden) && resp.TsNs == lastTsNs && lastTsNs > 0 {
-					lastTsNs--
+				// (e.TsNs > SinceNs). If a hidden event shares the same or an
+				// earlier nanosecond than lastTsNs, step back to resp.TsNs-1 so
+				// resubscribing replays it instead of permanently skipping it.
+				if errors.Is(err, filer_pb.ErrContentHidden) && resp.TsNs <= lastTsNs {
+					if resp.TsNs > 0 {
+						lastTsNs = resp.TsNs - 1
+					} else {
+						lastTsNs = 0
+					}
 				}
 				return fmt.Errorf("process %v: %w", resp, err)
 			}

@@ -66,13 +66,28 @@ func (fh *FileHandle) readFromChunks(buff []byte, offset int64) (int64, int64, e
 	}
 
 	if offset < int64(len(entry.Content)) {
-		want := int(min(int64(len(buff)), fileSize-offset))
-		n := copy(buff[:want], entry.Content[offset:])
-		if n < want {
-			clear(buff[n:want])
+		if len(entry.Chunks) == 0 {
+			want := int(min(int64(len(buff)), fileSize-offset))
+			n := copy(buff[:want], entry.Content[offset:])
+			if n < want {
+				clear(buff[n:want])
+			}
+			glog.V(4).Infof("file handle read cached %s [%d,%d] %d", fileFullPath, offset, offset+int64(want), want)
+			return int64(want), 0, nil
 		}
-		glog.V(4).Infof("file handle read cached %s [%d,%d] %d", fileFullPath, offset, offset+int64(want), want)
-		return int64(want), 0, nil
+		// Mixed inline + chunked entry: serve only the inline prefix from
+		// entry.Content so bytes past len(entry.Content) are read from chunks.
+		want := int(min(int64(len(buff)), int64(len(entry.Content))-offset))
+		n := copy(buff[:want], entry.Content[offset:])
+		if n < len(buff) && offset+int64(n) < fileSize {
+			more, ts, err := fh.entryChunkGroup.ReadDataAt(fileSize, buff[n:], offset+int64(n))
+			if err != nil && err != io.EOF {
+				glog.Errorf("file handle read %s: %v", fileFullPath, err)
+				return int64(n), ts, err
+			}
+			return int64(n) + int64(more), ts, err
+		}
+		return int64(n), 0, nil
 	}
 
 	totalRead, ts, err := fh.entryChunkGroup.ReadDataAt(fileSize, buff, offset)

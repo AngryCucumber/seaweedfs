@@ -204,9 +204,9 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		glog.V(2).Infof("late updates %s", key)
 	} else {
 		// find out what changed using the source filer (the entries belong to source)
-		lookupFn := fs.filerSource.LookupFileId
-		if lookupFn == nil {
-			lookupFn = filer.LookupFn(fs)
+		lookupFn := filer.LookupFn(fs)
+		if fs.filerSource != nil {
+			lookupFn = fs.filerSource.LookupFileId
 		}
 		deletedChunks, newChunks, err := compareChunks(lookupFn, oldEntry, newEntry)
 		if err != nil {

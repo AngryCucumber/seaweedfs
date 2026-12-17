@@ -60,8 +60,11 @@ func (i *FileHandleToInode) AcquireFileHandle(wfs *WFS, inode uint64, entry *fil
 		fh.entryLock.Lock()
 		// Never overwrite a reused handle holding uncommitted local mutations
 		// (dirty metadata or pending hidden-content truncations) with a stale
-		// entry read concurrently from metaCache before those mutations.
-		if fh.GetEntry().GetEntry() != entry && !fh.dirtyMetadata && fh.hiddenCut.Load() == 0 {
+		// entry read concurrently from metaCache before those mutations, and
+		// never regress an unhidden handle back to ContentHidden=true.
+		cur := fh.GetEntry().GetEntry()
+		if cur != entry && !fh.dirtyMetadata && fh.hiddenCut.Load() == 0 &&
+			!(cur != nil && !cur.ContentHidden && entry != nil && entry.ContentHidden) {
 			fh.SetEntry(entry)
 		}
 		fh.entryLock.Unlock()

@@ -5,14 +5,22 @@ import (
 	"context"
 	"crypto/md5"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -234,6 +242,320 @@ func TestCounterexample_Mount_PropFound_LseekVsAddUploadedChunkDataRace(t *testi
 				Offset:   uint64((i % 10) * 100),
 				Whence:   3,
 			}, out)
+		}
+	}()
+	wg.Wait()
+}
+
+type stubMountFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	volHost   string
+	updateErr error
+}
+
+func (s *stubMountFiler) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	return &filer_pb.AssignVolumeResponse{
+		FileId:   "1,01020304",
+		Location: &filer_pb.Location{Url: s.volHost, PublicUrl: s.volHost},
+	}, nil
+}
+
+func (s *stubMountFiler) CreateEntry(context.Context, *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (s *stubMountFiler) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if s.updateErr != nil {
+		return nil, s.updateErr
+	}
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (s *stubMountFiler) ListEntries(*filer_pb.ListEntriesRequest, filer_pb.SeaweedFiler_ListEntriesServer) error {
+	return nil
+}
+
+func (s *stubMountFiler) LookupVolume(context.Context, *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	return &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{
+		"1": {Locations: []*filer_pb.Location{{Url: s.volHost, PublicUrl: s.volHost}}},
+	}}, nil
+}
+
+// TestRegression_P1_MountExtendInlinePastLimitDoesNotCorruptContentAndMD5 covers P1-REG-6:
+// Extending a visible inline file beyond maxInlineExtendBytes (1 MiB) must promote
+// the inline bytes to a chunk (clearing Content & MD5) when storage is reachable,
+// or fail with EIO without leaving len(Content) < FileSize + stale MD5.
+func TestRegression_P1_MountExtendInlinePastLimitDoesNotCorruptContentAndMD5(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	// Case 1: Storage unreachable -> SetAttr must return EIO and leave FileSize=5 intact.
+	wfsFail := testWFS(t)
+	sum := md5.Sum([]byte("hello"))
+	fhFail := wfsFail.testOpen("/d/big_fail", &filer_pb.Entry{
+		Name:       "big_fail",
+		Content:    []byte("hello"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Md5: sum[:]},
+	})
+	var out fuse.AttrOut
+	st := wfsFail.SetAttr(nil, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: fhFail.inode},
+			Valid:    fuse.FATTR_SIZE,
+			Size:     maxInlineExtendBytes + 1,
+		},
+	}, &out)
+	if st == fuse.OK {
+		t.Fatal("P1-REG-6 regression: SetAttr past maxInlineExtendBytes returned OK despite failed inline promotion")
+	}
+	if got := fhFail.GetEntry().Attributes.FileSize; got != 5 {
+		t.Fatalf("P1-REG-6 regression: failed SetAttr mutated FileSize to %d (want 5)", got)
+	}
+
+	// Case 2: Storage reachable -> inline bytes promoted to chunk, Content & MD5 cleared, FileSize=1048577.
+	volSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"size":5}`))
+	}))
+	defer volSrv.Close()
+	volHost := strings.TrimPrefix(volSrv.URL, "http://")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubMountFiler{volHost: volHost})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	wfsOK := testWFS(t)
+	wfsOK.option.FilerAddresses = []pb.ServerAddress{pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port)}
+	wfsOK.option.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	fhOK := wfsOK.testOpen("/d/big_ok", &filer_pb.Entry{
+		Name:       "big_ok",
+		Content:    []byte("hello"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Md5: sum[:]},
+	})
+	st = wfsOK.SetAttr(nil, &fuse.SetAttrIn{
+		SetAttrInCommon: fuse.SetAttrInCommon{
+			InHeader: fuse.InHeader{NodeId: fhOK.inode},
+			Valid:    fuse.FATTR_SIZE,
+			Size:     maxInlineExtendBytes + 1,
+		},
+	}, &out)
+	if st != fuse.OK {
+		t.Fatalf("SetAttr promote inline to chunk failed: %v", st)
+	}
+	e := fhOK.GetEntry().GetEntry()
+	if len(e.Content) != 0 || len(e.Attributes.Md5) != 0 || len(e.Chunks) != 1 || e.Attributes.FileSize != maxInlineExtendBytes+1 {
+		t.Fatalf("P1-REG-6 regression: unexpected promoted entry: content=%d md5=%x chunks=%d size=%d",
+			len(e.Content), e.Attributes.Md5, len(e.Chunks), e.Attributes.FileSize)
+	}
+}
+
+// TestRegression_P1_MountAcquireFileHandleVsInvalidateNoRaceAndNoHiddenRegression covers P1-REG-7:
+// 1. Concurrent AcquireFileHandle and invalidateHandle must be race-free under -race.
+// 2. Concurrent Open passing a stale ContentHidden=true entry must never regress a
+//    cleanly flushed unhidden handle back to ContentHidden=true.
+func TestRegression_P1_MountAcquireFileHandleVsInvalidateNoRaceAndNoHiddenRegression(t *testing.T) {
+	wfs := testWFS(t)
+	clean := &filer_pb.Entry{
+		Name:          "a",
+		Content:       []byte("fresh"),
+		ContentHidden: false,
+		Attributes:    &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5},
+	}
+	fh := wfs.testOpen("/d/a", clean)
+
+	// Stale Open carrying ContentHidden=true must not regress the clean unhidden handle.
+	wfs.fhMap.AcquireFileHandle(wfs, fh.inode, hiddenEntry("a", 5))
+	if fh.GetEntry().ContentHidden || string(fh.GetEntry().Content) != "fresh" {
+		t.Fatalf("P1-REG-7 regression: concurrent Open regressed clean handle to ContentHidden=%v Content=%q",
+			fh.GetEntry().ContentHidden, fh.GetEntry().Content)
+	}
+
+	// Race stress between AcquireFileHandle and invalidateHandle.
+	ext := &filer_pb.Entry{
+		Name:       "a",
+		Content:    []byte("updated"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 7},
+	}
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/d", ext)); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			wfs.fhMap.AcquireFileHandle(wfs, fh.inode, &filer_pb.Entry{
+				Name:       "a",
+				Content:    []byte("open"),
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			wfs.invalidateHandle(util.FullPath("/d/a"), clean)
+		}
+	}()
+	wg.Wait()
+}
+
+// TestRegression_P1_MountMixedInlineAndChunkReadReadsChunks covers P1-REG-8:
+// Reading across the boundary of an entry having both inline Content ("hello")
+// and Chunks ("WORLD" at offset 5) must return "helloWORLD", not zero-pad over chunks.
+func TestRegression_P1_MountMixedInlineAndChunkReadReadsChunks(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	volSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("WORLD"))
+	}))
+	defer volSrv.Close()
+	volHost := strings.TrimPrefix(volSrv.URL, "http://")
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubMountFiler{volHost: volHost})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	wfs := testWFS(t)
+	wfs.option.FilerAddresses = []pb.ServerAddress{pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port)}
+	wfs.option.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	fh := wfs.testOpen("/d/mixed", &filer_pb.Entry{
+		Name:       "mixed",
+		Content:    []byte("hello"),
+		Chunks:     []*filer_pb.FileChunk{{FileId: "1,01020304", Offset: 5, Size: 5}},
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10},
+	})
+
+	buf := make([]byte, 10)
+	n, err := readDataByFileHandle(buf, fh, 0)
+	if err != nil {
+		t.Fatalf("read mixed inline+chunk entry: %v", err)
+	}
+	if string(buf[:n]) != "helloWORLD" {
+		t.Fatalf("P1-REG-8 regression: mixed inline+chunk read got %q (n=%d), want \"helloWORLD\"", buf[:n], n)
+	}
+}
+
+// TestRegression_P1_MountRemoveXAttrFailurePreservesMemoryAndNoXAttrRace covers P1-REG-9:
+// 1. RemoveXAttr failing on saveEntry must NOT delete the xattr from the live handle.
+// 2. Concurrent SetXAttr, GetXAttr, and ListXAttr must be race-free under -race.
+func TestRegression_P1_MountRemoveXAttrFailurePreservesMemoryAndNoXAttrRace(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubMountFiler{updateErr: fmt.Errorf("injected EIO")})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	wfs := testWFS(t)
+	wfs.option.FilerAddresses = []pb.ServerAddress{pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port)}
+	wfs.option.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	fh := wfs.testOpen("/d/xa", &filer_pb.Entry{
+		Name:       "xa",
+		Extended:   map[string][]byte{XATTR_PREFIX + "user.k": []byte("val")},
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 0},
+	})
+
+	// Filer UpdateEntry fails -> RemoveXAttr must return non-OK AND keep xattr in memory.
+	st := wfs.RemoveXAttr(nil, &fuse.InHeader{NodeId: fh.inode}, "user.k")
+	if st == fuse.OK {
+		t.Fatal("precondition: expected RemoveXAttr to fail when filer returns error")
+	}
+	dst := make([]byte, 16)
+	sz, gst := wfs.GetXAttr(nil, &fuse.InHeader{NodeId: fh.inode}, "user.k", dst)
+	if gst != fuse.OK || string(dst[:sz]) != "val" {
+		t.Fatalf("P1-REG-9 regression: failed RemoveXAttr corrupted in-memory xattr: status=%v val=%q", gst, dst[:sz])
+	}
+
+	// Concurrent SetXAttr vs GetXAttr/ListXAttr under -race.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			wfs.SetXAttr(nil, &fuse.SetXAttrIn{InHeader: fuse.InHeader{NodeId: fh.inode}}, fmt.Sprintf("user.k%d", i%5), []byte("v"))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64)
+		for i := 0; i < 100; i++ {
+			wfs.GetXAttr(nil, &fuse.InHeader{NodeId: fh.inode}, "user.k", buf)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 256)
+		for i := 0; i < 100; i++ {
+			wfs.ListXAttr(nil, &fuse.InHeader{NodeId: fh.inode}, buf)
+		}
+	}()
+	wg.Wait()
+}
+
+// TestRegression_P1_MountDoFlushVsLookupNoDataRace covers P1-REM-9:
+// Concurrent doFlush and Lookup on an open handle must have zero -race data races.
+func TestRegression_P1_MountDoFlushVsLookupNoDataRace(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubMountFiler{})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	wfs := testWFS(t)
+	wfs.option.FilerAddresses = []pb.ServerAddress{pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port)}
+	wfs.option.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+
+	if err := wfs.metaCache.InsertEntry(context.Background(), &filer.Entry{
+		FullPath: util.FullPath("/d"),
+		Attr:     filer.Attr{Mode: 0755 | 0040000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dirInode := wfs.inodeToPath.Lookup(util.FullPath("/d"), 1, true, false, 0, true)
+
+	fh := wfs.testOpen("/d/fl", &filer_pb.Entry{
+		Name:       "fl",
+		Content:    []byte("abc"),
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+	})
+	if err := wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/d", fh.GetEntry().GetEntry())); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			fh.entryLock.Lock()
+			fh.dirtyMetadata = true
+			fh.entryLock.Unlock()
+			wfs.doFlush(fh, 1000, 1000)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			var out fuse.EntryOut
+			wfs.Lookup(nil, &fuse.InHeader{NodeId: dirInode}, "fl", &out)
 		}
 	}()
 	wg.Wait()

@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 /**
@@ -112,7 +113,10 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
-	if !fh.dirtyMetadata {
+	fh.entryLock.RLock()
+	dirty := fh.dirtyMetadata
+	fh.entryLock.RUnlock()
+	if !dirty {
 		return fuse.OK
 	}
 
@@ -129,6 +133,7 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 
 	err := wfs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
+		fh.entryLock.Lock()
 		entry := fh.GetEntry()
 		entry.Name = name // this flush may be just after a rename operation
 
@@ -142,20 +147,12 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 			}
 			entry.Attributes.Mtime = time.Now().Unix()
 		}
+		origChunks := append([]*filer_pb.FileChunk(nil), entry.GetChunks()...)
+		fh.entryLock.Unlock()
 
-		request := &filer_pb.CreateEntryRequest{
-			Directory:                string(dir),
-			Entry:                    entry.GetEntry(),
-			Signatures:               []int32{wfs.signature},
-			SkipCheckParentDirectory: true,
-		}
+		glog.V(4).Infof("%s set chunks: %v", fileFullPath, len(origChunks))
 
-		glog.V(4).Infof("%s set chunks: %v", fileFullPath, len(entry.GetChunks()))
-		//for i, chunk := range entry.GetChunks() {
-		//	glog.V(4).Infof("%s chunks %d: %v [%d,%d)", fileFullPath, i, chunk.GetFileIdString(), chunk.Offset, chunk.Offset+int64(chunk.Size))
-		//}
-
-		manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(entry.GetChunks())
+		manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(origChunks)
 
 		chunks, _ := filer.CompactFileChunks(wfs.LookupFn(), nonManifestChunks)
 		chunks, manifestErr := filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), chunks)
@@ -163,7 +160,22 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 			// not good, but should be ok
 			glog.V(0).Infof("MaybeManifestize: %v", manifestErr)
 		}
-		entry.Chunks = append(chunks, manifestChunks...)
+		mergedChunks := append(chunks, manifestChunks...)
+
+		fh.entryLock.Lock()
+		entry = fh.GetEntry()
+		entry.Chunks = mergedChunks
+		// Clone before mapping UID/GID so concurrent Lookup/GetAttr readers
+		// never race with or observe filer-side IDs on the live handle entry.
+		reqEntry := proto.Clone(entry.GetEntry()).(*filer_pb.Entry)
+		fh.entryLock.Unlock()
+
+		request := &filer_pb.CreateEntryRequest{
+			Directory:                string(dir),
+			Entry:                    reqEntry,
+			Signatures:               []int32{wfs.signature},
+			SkipCheckParentDirectory: true,
+		}
 
 		wfs.mapPbIdFromLocalToFiler(request.Entry)
 		defer wfs.mapPbIdFromFilerToLocal(request.Entry)
@@ -173,13 +185,17 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 			return fmt.Errorf("fh flush create %s: %v", fileFullPath, err)
 		}
 
-		wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry(request.Directory, request.Entry))
+		metaEntry := proto.Clone(request.Entry).(*filer_pb.Entry)
+		wfs.mapPbIdFromFilerToLocal(metaEntry)
+		wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry(request.Directory, metaEntry))
 
 		return nil
 	})
 
 	if err == nil {
+		fh.entryLock.Lock()
 		fh.dirtyMetadata = false
+		fh.entryLock.Unlock()
 	}
 
 	if err != nil {

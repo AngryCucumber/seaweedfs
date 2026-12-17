@@ -298,6 +298,104 @@ for role in master volume filer s3; do
 	"$PKG/$role/bin/stop_$role.sh" >/dev/null 2>&1
 done
 
+# ---- 10b. P1 回归：进程角色识别、原子锁协议、Cassandra PID 保护、JMX 规则锚点 ----
+fresh_package "$FAKE_WEED"
+mkdir -p "$T/my master dir/vol" "$T/my master dir/log"
+printf 'dir = %s\nlogdir = %s\n' "$T/my master dir/vol" "$T/my master dir/log" >"$PKG/volume/conf/volume.conf"
+START_CHECK_SECONDS=1 "$PKG/volume/bin/start_volume.sh" --daemon >/dev/null 2>&1
+vol_pid=$(cat "$PKG/volume/bin/volume.pid" 2>/dev/null)
+LEFTOVER+=("$vol_pid")
+# 把 volume 的 pid 写入 master.pid，模拟参数/路径含 " master " 的误杀场景
+echo "$vol_pid" >"$PKG/master/bin/master.pid"
+"$PKG/master/bin/stop_master.sh" >/dev/null 2>&1
+expect "P1-REG-11a: 路径/参数含空格与 master 的 volume 进程不被 stop_master.sh 误杀" 'alive "$vol_pid" && [ ! -e "$PKG/master/bin/master.pid" ]'
+"$PKG/volume/bin/stop_volume.sh" >/dev/null 2>&1
+
+# P1-REG-11b: 陈旧锁并发抢占不双启 + 空锁目录可恢复 + 双解锁不删他锁
+printf 'mdir = %s\nlogdir = %s\n' "$T/data/master" "$T/log/locktest" >"$PKG/master/conf/master.conf"
+lock_race_ok=1
+for round in 1 2 3 4 5; do
+	rm -rf "$PKG/master/bin/.master.lock" "$PKG/master/bin/.master.lock.reclaim" "$PKG/master/bin/master.pid"
+	mkdir -p "$PKG/master/bin/.master.lock"
+	echo "999999" >"$PKG/master/bin/.master.lock/pid"
+	START_CHECK_SECONDS=1 "$PKG/master/bin/start_master.sh" --daemon >/dev/null 2>&1 &
+	p1=$!
+	START_CHECK_SECONDS=1 "$PKG/master/bin/start_master.sh" --daemon >/dev/null 2>&1 &
+	p2=$!
+	wait "$p1"; r1=$?
+	wait "$p2"; r2=$?
+	if [ $(( (r1 == 0) + (r2 == 0) )) -ne 1 ]; then
+		lock_race_ok=0
+		break
+	fi
+	"$PKG/master/bin/stop_master.sh" >/dev/null 2>&1
+done
+expect "P1-REG-11b: 陈旧锁并发启动每轮严格仅 1 个进程胜出（无双启）" '[ "$lock_race_ok" = 1 ]'
+
+rm -rf "$PKG/master/bin/.master.lock" "$PKG/master/bin/.master.lock.reclaim" "$PKG/master/bin/master.pid"
+mkdir -p "$PKG/master/bin/.master.lock"
+LOCK_EMPTY_GRACE_SECONDS=1 START_CHECK_SECONDS=1 "$PKG/master/bin/start_master.sh" --daemon >/dev/null 2>&1
+status=$?
+pid=$(cat "$PKG/master/bin/master.pid" 2>/dev/null)
+LEFTOVER+=("${pid:-}")
+expect "P1-REG-11b: 孤立空锁目录经宽限期自动恢复不永久死锁" '[ "$status" = 0 ] && [ -n "$pid" ] && alive "$pid"'
+"$PKG/master/bin/stop_master.sh" >/dev/null 2>&1
+
+# P1-REG-12 + 端口 64 位溢出保护：Cassandra 失败分支不删新进程 PID 文件，拒绝溢出端口
+cass_test_ok=0
+(
+	CASSANDRA_HOME=$T/cass-test
+	mkdir -p "$CASSANDRA_HOME/bin" "$CASSANDRA_HOME/conf"
+	PID_FILE=$CASSANDRA_HOME/bin/cassandra.pid
+	CONF=$CASSANDRA_HOME/conf/massdb-cassandra.conf
+	# shellcheck source=../meta/cassandra/bin/massdb-cassandra-common.sh
+	source "$ROOT/package/meta/cassandra/bin/massdb-cassandra-common.sh"
+	printf 'jmx_exporter_port = 18446744073709551616\n' >"$CONF"
+	if cass_read_conf 2>/dev/null; then exit 1; fi
+	echo "56789" >"$PID_FILE"
+	# 模拟旧失败 pid=12345 尝试清理时，PID_FILE 已被新进程 56789 覆写
+	pid=12345
+	if [ -n "$pid" ]; then
+		cass_rm_pid_if "$pid"
+	elif [ -e "$PID_FILE" ] && ! cass_pid_from_file >/dev/null 2>&1; then
+		rm -f "$PID_FILE"
+	fi
+	[ "$(cat "$PID_FILE" 2>/dev/null)" = "56789" ]
+) && cass_test_ok=1
+expect "P1-REG-12: Cassandra 失败清理不误删新 PID 文件且拒绝 64 位溢出端口" '[ "$cass_test_ok" = 1 ]'
+
+# P1-REM-16: jmx-exporter.yaml 正则带冒号锚点，MeanRate 不误匹配 Mean
+if command -v python3 >/dev/null 2>&1; then
+	jmx_ok=0
+	python3 - "$ROOT/package/meta/cassandra/conf/jmx-exporter.yaml" <<'PY' && jmx_ok=1
+import re, sys
+patterns = []
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for line in f:
+        m = re.match(r"^\s*-\s*pattern:\s*'([^']+)'", line)
+        if m:
+            patterns.append(re.compile(r"^.*(?:" + m.group(1) + r").*$"))
+assert len(patterns) >= 9, f"expected >=9 rules, got {len(patterns)}"
+should_match = [
+    "org.apache.cassandra.metrics<type=Table, keyspace=seaweedfs, scope=filemeta, name=ReadLatency><>Mean: 1.5",
+    "org.apache.cassandra.metrics<type=Table, keyspace=seaweedfs, scope=filemeta, name=ReadLatency><>99thPercentile: 9.2",
+    "org.apache.cassandra.metrics<type=DroppedMessage, scope=MUTATION, name=Dropped><>Count: 7",
+    "org.apache.cassandra.metrics<type=Compaction, name=PendingTasks><>Value: 3",
+]
+must_not_match = [
+    "org.apache.cassandra.metrics<type=Table, keyspace=seaweedfs, scope=filemeta, name=ReadLatency><>MeanRate: 0.5",
+    "org.apache.cassandra.metrics<type=DroppedMessage, scope=MUTATION, name=Dropped><>MeanRate: 0.0",
+    "org.apache.cassandra.metrics<type=Compaction, name=CompletedTasks><>MeanRate: 0.1",
+    "org.apache.cassandra.metrics<type=Table, keyspace=system, scope=local, name=ReadLatency><>Mean: 1.0",
+]
+for s in should_match:
+    assert any(p.match(s) for p in patterns), f"expected match for {s}"
+for s in must_not_match:
+    assert not any(p.match(s) for p in patterns), f"unexpected match for {s}"
+PY
+	expect "P1-REM-16: jmx-exporter.yaml 规则精确匹配 Mean/Max/99thPercentile 且不误匹配 MeanRate" '[ "$jmx_ok" = 1 ]'
+fi
+
 # ---- 11. 真实 weed：toml 从角色 conf 目录读取，SIGTERM 停止 ----
 # weed 读到语法错误的 toml 会 Fatal 退出并报出文件路径，以此确认读的是哪个目录。
 if [ -n "${REAL_WEED:-}" ]; then

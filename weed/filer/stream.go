@@ -316,6 +316,9 @@ func (c *ChunkStreamReader) isBufferEmpty() bool {
 func (c *ChunkStreamReader) Seek(offset int64, whence int) (int64, error) {
 	c.bufferLock.Lock()
 	defer c.bufferLock.Unlock()
+	if c.initErr != nil {
+		return 0, c.initErr
+	}
 
 	var err error
 	switch whence {

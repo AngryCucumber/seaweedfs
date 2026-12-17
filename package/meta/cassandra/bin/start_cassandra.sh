@@ -82,7 +82,11 @@ status=$?
 sleep "${START_CHECK_SECONDS:-5}"
 pid=$(cass_pid_from_file || true)
 if [ "$status" != 0 ] || [ -z "$pid" ] || ! cass_alive "$pid" || ! cass_is_ours "$pid"; then
-	[ -n "$pid" ] && cass_rm_pid_if "$pid" || rm -f "$PID_FILE"
+	if [ -n "$pid" ]; then
+		cass_rm_pid_if "$pid"
+	elif [ -e "$PID_FILE" ] && ! cass_pid_from_file >/dev/null 2>&1; then
+		rm -f "$PID_FILE"
+	fi
 	cass_err "启动失败或启动后立即退出，$out 末尾："
 	tail -n 20 "$out" >&2
 	exit 1

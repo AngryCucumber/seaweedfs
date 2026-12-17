@@ -88,17 +88,18 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 
 	// put data at the specified offset in target file
 	fhOut.dirtyPages.writerPattern.MonitorWriteAt(int64(in.OffOut), int(in.Len))
+	tsNs := fhOut.writeTsNs()
+	fhOut.entryLock.Lock()
 	fhOut.entry.Content = nil
 	fhOut.clearHiddenContent(fhOut.entry.GetEntry())
-	fhOut.dirtyPages.AddPage(int64(in.OffOut), data, fhOut.dirtyPages.writerPattern.IsSequentialMode(), fhOut.writeTsNs())
 	fhOut.entry.Attributes.FileSize = uint64(max(int64(in.OffOut)+totalRead, int64(fhOut.entry.Attributes.FileSize)))
 	fhOut.dirtyMetadata = true
-	written = uint32(totalRead)
-
-	// detect mime type
-	if written > 0 && in.OffOut <= 512 {
+	if totalRead > 0 && in.OffOut <= 512 {
 		fhOut.contentType = http.DetectContentType(data)
 	}
+	fhOut.entryLock.Unlock()
+	fhOut.dirtyPages.AddPage(int64(in.OffOut), data, fhOut.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
+	written = uint32(totalRead)
 
 	return written, fuse.OK
 }

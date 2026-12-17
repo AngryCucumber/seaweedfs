@@ -17,7 +17,10 @@ import (
 var licenseDeniedRetryInterval = 5 * time.Second
 
 type MetadataProcessor struct {
-	activeJobs           map[int64]*filer_pb.SubscribeMetadataResponse
+	activeJobs           map[uint64]*filer_pb.SubscribeMetadataResponse
+	nextJobID            uint64
+	hasAborted           bool
+	abortedMinTs         int64
 	activeJobsLock       sync.Mutex
 	activeJobsCond       *sync.Cond
 	concurrencyLimit     int
@@ -30,7 +33,7 @@ type MetadataProcessor struct {
 func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs int64) *MetadataProcessor {
 	t := &MetadataProcessor{
 		fn:               fn,
-		activeJobs:       make(map[int64]*filer_pb.SubscribeMetadataResponse),
+		activeJobs:       make(map[uint64]*filer_pb.SubscribeMetadataResponse),
 		concurrencyLimit: concurrency,
 		stopCh:           make(chan struct{}),
 	}
@@ -73,22 +76,30 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 	if t.stopped() {
 		return
 	}
-	t.activeJobs[resp.TsNs] = resp
+	t.nextJobID++
+	jobID := t.nextJobID
+	t.activeJobs[jobID] = resp
 	go func() {
 		completed := false
 		defer func() {
 			t.activeJobsLock.Lock()
-			delete(t.activeJobs, resp.TsNs)
-			if completed {
-				// if is the oldest job, write down the watermark
+			delete(t.activeJobs, jobID)
+			if !completed {
+				if !t.hasAborted || resp.TsNs < t.abortedMinTs {
+					t.hasAborted = true
+					t.abortedMinTs = resp.TsNs
+				}
+			} else if !t.stopped() && (!t.hasAborted || resp.TsNs < t.abortedMinTs) {
+				// Advance watermark only when no active job has an older or
+				// equal TsNs, and never past any aborted/unfinished job.
 				isOldest := true
-				for ts := range t.activeJobs {
-					if resp.TsNs > ts {
+				for _, other := range t.activeJobs {
+					if resp.TsNs >= other.TsNs {
 						isOldest = false
 						break
 					}
 				}
-				if isOldest {
+				if isOldest && resp.TsNs > t.processedTsWatermark.Load() {
 					t.processedTsWatermark.Store(resp.TsNs)
 				}
 			}

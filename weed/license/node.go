@@ -141,20 +141,23 @@ func (n *Node) Apply(u *Update) {
 		}
 	}
 	n.publishLocked(now)
-	var cache []byte
-	if changed && n.cachePath != "" {
-		cache = n.cacheLocked()
-	}
+	needPersist := changed && n.cachePath != ""
 	n.mu.Unlock()
 
-	if cache != nil {
-		n.persistCache(cache)
+	if needPersist {
+		n.persistCache()
 	}
 }
 
-func (n *Node) persistCache(cache []byte) {
+// persistCache snapshots the latest state under cacheMu -> mu so concurrent
+// Apply calls can never overwrite a newer cluster/certificate cache with stale
+// bytes on disk.
+func (n *Node) persistCache() {
 	n.cacheMu.Lock()
 	defer n.cacheMu.Unlock()
+	n.mu.Lock()
+	cache := n.cacheLocked()
+	n.mu.Unlock()
 	if bytes.Equal(cache, n.lastCache) {
 		return
 	}

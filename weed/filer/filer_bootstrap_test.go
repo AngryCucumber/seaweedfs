@@ -34,6 +34,7 @@ type bootstrapPeer struct {
 	entries  []*filer_pb.TraverseBfsMetadataResponse
 	logDays  []string
 	logFiles map[string][]string
+	listErr  map[string]error
 	events   []*filer_pb.SubscribeMetadataResponse
 	sinceNs  []int64
 	bfsCalls atomic.Int32
@@ -61,29 +62,38 @@ func (p *bootstrapPeer) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataReque
 func (p *bootstrapPeer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if req.Directory == filer.SystemLogDir {
-		for i, day := range p.logDays {
-			if req.Limit > 0 && uint32(i) >= req.Limit {
+	if err := p.listErr[req.Directory]; err != nil {
+		return err
+	}
+	sendPage := func(items []string, isDir bool) error {
+		var sent uint32
+		for _, item := range items {
+			if req.StartFromFileName != "" {
+				if req.InclusiveStartFrom {
+					if item < req.StartFromFileName {
+						continue
+					}
+				} else if item <= req.StartFromFileName {
+					continue
+				}
+			}
+			if req.Limit > 0 && sent >= req.Limit {
 				break
 			}
-			if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: day, IsDirectory: true}}); err != nil {
+			if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: item, IsDirectory: isDir}}); err != nil {
 				return err
 			}
+			sent++
 		}
 		return nil
+	}
+	if req.Directory == filer.SystemLogDir {
+		return sendPage(p.logDays, true)
 	}
 	if strings.HasPrefix(req.Directory, filer.SystemLogDir+"/") {
 		day := strings.TrimPrefix(req.Directory, filer.SystemLogDir+"/")
 		if files, ok := p.logFiles[day]; ok {
-			for i, name := range files {
-				if req.Limit > 0 && uint32(i) >= req.Limit {
-					break
-				}
-				if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: name}}); err != nil {
-					return err
-				}
-			}
-			return nil
+			return sendPage(files, false)
 		}
 	}
 	return status.Errorf(codes.NotFound, "%s: %v", req.Directory, filer_pb.ErrNotFound)

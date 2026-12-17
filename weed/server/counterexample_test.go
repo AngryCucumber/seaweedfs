@@ -2,9 +2,11 @@ package weed_server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
@@ -14,6 +16,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
@@ -348,5 +351,203 @@ func TestRegression_P0_RenameToExemptBlockedUnderDeniedLicense(t *testing.T) {
 		OldDirectory: "/data", OldName: "secret.txt", NewDirectory: "/etc", NewName: "moved.txt",
 	}); err != nil {
 		t.Fatalf("rename under VALID license unexpectedly failed: %v", err)
+	}
+}
+
+type stubMasterPeerServer struct {
+	master_pb.UnimplementedSeaweedServer
+	mu    sync.Mutex
+	nodes []*master_pb.DataNodeInfo
+}
+
+func (s *stubMasterPeerServer) GetLedger(context.Context, *master_pb.GetLedgerRequest) (*master_pb.GetLedgerResponse, error) {
+	return &master_pb.GetLedgerResponse{Ledger: &master_pb.NodeLedgerSnapshot{Term: 1, Revision: 1}}, nil
+}
+
+func (s *stubMasterPeerServer) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return &master_pb.VolumeListResponse{
+		TopologyInfo: &master_pb.TopologyInfo{
+			DataCenterInfos: []*master_pb.DataCenterInfo{{
+				RackInfos: []*master_pb.RackInfo{{
+					DataNodeInfos: append([]*master_pb.DataNodeInfo(nil), s.nodes...),
+				}},
+			}},
+		},
+	}, nil
+}
+
+// TestRegression_P1_MasterPeersCallHandlesHttpDotGrpcFormat covers P1-REG-2:
+// masterPeers.call must translate SeaweedFS "host:http.grpc" addresses via
+// safeMasterGrpcAddress instead of passing "9333.<grpc>" to gRPC dial.
+func TestRegression_P1_MasterPeersCallHandlesHttpDotGrpcFormat(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer()
+	master_pb.RegisterSeaweedServer(srv, &stubMasterPeerServer{})
+	go srv.Serve(lis)
+	defer srv.Stop()
+
+	grpcPort := lis.Addr().(*net.TCPAddr).Port
+	peers := masterPeers{ms: &MasterServer{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	addr := fmt.Sprintf("127.0.0.1:9333.%d", grpcPort)
+	if _, err := peers.GetLedger(context.Background(), addr); err != nil {
+		t.Fatalf("P1-REG-2 regression: masterPeers.GetLedger(%q) failed: %v", addr, err)
+	}
+
+	// Verify safeMasterGrpcAddress rejects invalid/overflow ports.
+	for _, bad := range []string{"127.0.0.1:60000", "127.0.0.1:0", "127.0.0.1:abc.19333", ":9333"} {
+		if got, err := safeMasterGrpcAddress(bad); err == nil {
+			t.Fatalf("safeMasterGrpcAddress(%q) unexpectedly succeeded with %q", bad, got)
+		}
+	}
+}
+
+// TestRegression_P1_PeerGuardDeniesRemovedPeerAndAllowsIPv6WithGrpcPort covers
+// P1-REG-3 (removed initial -peers master denied) and P1-REM-7 (IPv6 with explicit gRPC port).
+func TestRegression_P1_PeerGuardDeniesRemovedPeerAndAllowsIPv6WithGrpcPort(t *testing.T) {
+	ctx := context.Background()
+	g := newLicensePeerGuard("10.0.0.1:9333", map[string]pb.ServerAddress{
+		"10.0.0.2:9333": "10.0.0.2:9333",
+	}, "::ffff:192.168.0.0/112")
+
+	// P1-REG-3: once 10.0.0.2 is removed from active Raft hosts, allows() must deny it.
+	if g.allows(ctx, net.ParseIP("10.0.0.2"), []string{"10.0.0.1"}) {
+		t.Fatal("P1-REG-3 regression: removed initial peer 10.0.0.2 was still allowed by licensePeerGuard")
+	}
+	// IPv4-mapped IPv6 CIDR in peer_ips must allow matching IPv4 caller.
+	if !g.allows(ctx, net.ParseIP("192.168.1.5"), []string{"10.0.0.1"}) {
+		t.Fatal("IPv4-mapped IPv6 CIDR ::ffff:192.168.0.0/112 failed to allow 192.168.1.5")
+	}
+
+	// P1-REM-7: IPv6 master with explicit gRPC port "[::1]:9333.19334" must extract "::1".
+	if got := licensePeerHost("[::1]:9333.19334"); got != "::1" {
+		t.Fatalf("P1-REM-7 regression: licensePeerHost([::1]:9333.19334) = %q, want \"::1\"", got)
+	}
+	if !g.allows(ctx, net.ParseIP("::1"), []string{licensePeerHost("[::1]:9333.19334")}) {
+		t.Fatal("P1-REM-7 regression: IPv6 peer [::1]:9333.19334 was rejected by licensePeerGuard")
+	}
+}
+
+// TestRegression_P1_VolumePeerCacheRefreshesForNewlyJoinedServer covers P1-REG-4:
+// A newly joined volume server must be recognized immediately without a 1s
+// negative-cache blackout from an earlier VolumeList refresh.
+func TestRegression_P1_VolumePeerCacheRefreshesForNewlyJoinedServer(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubMaster := &stubMasterPeerServer{
+		nodes: []*master_pb.DataNodeInfo{{Id: "127.0.0.1:8081", GrpcPort: 18081}},
+	}
+	srv := grpc.NewServer()
+	master_pb.RegisterSeaweedServer(srv, stubMaster)
+	go srv.Serve(lis)
+	defer srv.Stop()
+
+	masterAddr := pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port)
+	vs := &VolumeServer{
+		grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		currentMaster:  masterAddr,
+	}
+	ctx := context.Background()
+
+	if !vs.isClusterVolumeServer(ctx, "127.0.0.1:8081.18081") {
+		t.Fatal("precondition: vol1 must be recognized")
+	}
+	// Canonical equivalence: IPv4-mapped IPv6 form matches cached IPv4 entry.
+	if !vs.isClusterVolumeServer(ctx, "[::ffff:127.0.0.1]:8081.18081") {
+		t.Fatal("IPv4-mapped IPv6 peer address failed to match cached IPv4 volume server")
+	}
+
+	// Immediately add a brand-new volume server vol2 to master topology (<10ms after first query).
+	stubMaster.mu.Lock()
+	stubMaster.nodes = append(stubMaster.nodes, &master_pb.DataNodeInfo{Id: "127.0.0.1:8082", GrpcPort: 18082})
+	stubMaster.mu.Unlock()
+
+	if !vs.isClusterVolumeServer(ctx, "127.0.0.1:8082.18082") {
+		t.Fatal("P1-REG-4 regression: newly joined volume server vol2 was falsely rejected by negative cache")
+	}
+}
+
+// TestRegression_P1_UpdateEntryValidLicenseSparseMtimeDoesNotResurrectContent covers P1-REG-5:
+// Under a VALID license, UpdateEntry with Content=nil, matching FileSize, and updated Mtime
+// (e.g. ftruncate(0)+ftruncate(N) sparse overwrite) must NOT resurrect old inline bytes.
+func TestRegression_P1_UpdateEntryValidLicenseSparseMtimeDoesNotResurrectContent(t *testing.T) {
+	fs := newTestFilerServerForCounterexample(t, true)
+	ctx := context.Background()
+	if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath("/data/sparse_mtime.bin"),
+		Attr:     filer.Attr{Mode: 0644, FileSize: 5},
+		Content:  []byte("hello"),
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+		Directory: "/data",
+		Entry: &filer_pb.Entry{
+			Name:       "sparse_mtime.bin",
+			Content:    nil,
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Mtime: 1700000999},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := fs.filer.FindEntry(ctx, util.FullPath("/data/sparse_mtime.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.Content) != 0 {
+		t.Fatalf("P1-REG-5 regression: UpdateEntry under VALID license resurrected %q on Mtime-updated sparse overwrite", stored.Content)
+	}
+}
+
+// TestRegression_P1_CreateEntryOldClientHardLinkPreservesSharedContent covers P1-REM-8:
+// Under a DENIED license, an older flagless client creating a new hard link via
+// CreateEntry (Content=nil, ContentHidden=false, HardLinkId set) must preserve
+// the shared hard-link inline content instead of wiping it for all links.
+func TestRegression_P1_CreateEntryOldClientHardLinkPreservesSharedContent(t *testing.T) {
+	fs := newTestFilerServerForCounterexample(t, false)
+	ctx := context.Background()
+	hlID := filer.HardLinkId([]byte("0123456789abcdef"))
+	if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+		FullPath:        util.FullPath("/data/orig.txt"),
+		Attr:            filer.Attr{Mode: 0644, FileSize: 6},
+		Content:         []byte("secret"),
+		HardLinkId:      hlID,
+		HardLinkCounter: 1,
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Old flagless client creates a new hard link /data/link.txt with OExcl=true and Content=nil.
+	if _, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+		Directory: "/data",
+		OExcl:     true,
+		Entry: &filer_pb.Entry{
+			Name:            "link.txt",
+			Content:         nil,
+			ContentHidden:   false,
+			HardLinkId:      hlID,
+			HardLinkCounter: 2,
+			Attributes:      &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 6},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []string{"/data/orig.txt", "/data/link.txt"} {
+		stored, err := fs.filer.FindEntry(ctx, util.FullPath(p))
+		if err != nil {
+			t.Fatalf("FindEntry(%s): %v", p, err)
+		}
+		if string(stored.Content) != "secret" {
+			t.Fatalf("P1-REM-8 regression: flagless hard-link CreateEntry wiped content of %s: got %q, want \"secret\"", p, stored.Content)
+		}
 	}
 }

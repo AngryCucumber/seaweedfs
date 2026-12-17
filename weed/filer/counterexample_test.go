@@ -5,6 +5,8 @@ import (
 	"compress/gzip"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -20,7 +22,9 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // TestCounterexample_Filer_P1_7_BootstrapUTCMidnightCrashLoop
@@ -213,4 +217,158 @@ func TestRegression_P0_UntruncatedCorruptGzipDoesNotStreamResumeCorruptData(t *t
 	if err == nil {
 		t.Fatalf("P0-REM-2 regression: StreamContent returned err==nil after corrupt untruncated gzip replica; out=%q", out.String()[:min(32, out.Len())])
 	}
+}
+
+// TestRegression_P1_BootstrapLogCoveragePaginatesAndPropagatesIntraDayError covers P1-REM-10:
+// 1. checkBootstrapLogCoverage paginates beyond 1000 entries to find day directories.
+// 2. Transient intra-day ListEntries errors (e.g. Unavailable) fail closed instead of
+//    being silently ignored.
+func TestRegression_P1_BootstrapLogCoveragePaginatesAndPropagatesIntraDayError(t *testing.T) {
+	// Part 1: >1000 non-date entries precede the earliest day "2026-12-08".
+	peer1, addr1 := startBootstrapPeer(t)
+	days := make([]string, 0, 1051)
+	for i := 0; i < 1050; i++ {
+		days = append(days, fmt.Sprintf("0000-junk-%04d", i))
+	}
+	days = append(days, "2026-12-08")
+	peer1.mu.Lock()
+	peer1.logDays = days
+	peer1.mu.Unlock()
+
+	store1 := &leveldb.LevelDBStore{}
+	if err := store1.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	defer store1.Shutdown()
+	f1 := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress("127.0.0.1:8889"), "", "", "", "", 0, nil)
+	f1.SetStore(store1)
+
+	cut := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	if err := f1.MaybeBootstrapFromOnePeer(context.Background(), pb.ServerAddress("127.0.0.1:8889"), []*master_pb.ClusterNodeUpdate{{Address: string(addr1)}}, cut); err == nil {
+		t.Fatal("P1-REM-10 regression: checkBootstrapLogCoverage missed day directory past 1000-entry page boundary")
+	}
+
+	// Part 2: Intra-day ListEntries returns Unavailable -> must fail bootstrap (not swallow error).
+	peer2, addr2 := startBootstrapPeer(t)
+	peer2.mu.Lock()
+	peer2.logDays = []string{"2026-12-08"}
+	peer2.listErr = map[string]error{
+		filer.SystemLogDir + "/2026-12-08": status.Error(codes.Unavailable, "peer busy"),
+	}
+	peer2.mu.Unlock()
+
+	store2 := &leveldb.LevelDBStore{}
+	if err := store2.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Shutdown()
+	f2 := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress("127.0.0.1:8889"), "", "", "", "", 0, nil)
+	f2.SetStore(store2)
+
+	sameDayCut := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	if err := f2.MaybeBootstrapFromOnePeer(context.Background(), pb.ServerAddress("127.0.0.1:8889"), []*master_pb.ClusterNodeUpdate{{Address: string(addr2)}}, sameDayCut); err == nil {
+		t.Fatal("P1-REM-10 regression: checkBootstrapLogCoverage silently swallowed intra-day Unavailable error")
+	}
+}
+
+// TestRegression_P1_MetaAggregatorPreservesHiddenEventRollback covers P1-REM-11:
+// When a peer sends an out-of-order or same-nanosecond hidden-content event
+// (resp.TsNs <= lastTsNs), MetaAggregator must roll lastTsNs back to resp.TsNs-1
+// and loopSubscribeToOneFiler must preserve that rollback across reconnects.
+func TestRegression_P1_MetaAggregatorPreservesHiddenEventRollback(t *testing.T) {
+	peer, addr := startBootstrapPeer(t)
+	peer.mu.Lock()
+	peer.events = []*filer_pb.SubscribeMetadataResponse{
+		{
+			Directory: "/d",
+			TsNs:      200,
+			EventNotification: &filer_pb.EventNotification{
+				NewParentPath: "/d",
+				NewEntry:      &filer_pb.Entry{Name: "ok.txt", Content: []byte("ok"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 2}},
+			},
+		},
+		{
+			Directory: "/d",
+			TsNs:      150, // out-of-order (< 200) and hidden!
+			EventNotification: &filer_pb.EventNotification{
+				NewParentPath: "/d",
+				NewEntry:      &filer_pb.Entry{Name: "secret.txt", ContentHidden: true, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 6}},
+			},
+		},
+	}
+	peer.mu.Unlock()
+
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+
+	f := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress("127.0.0.1:8889"), "", "", "", "", 0, nil)
+	f.SetStore(store)
+	ma := filer.NewMetaAggregator(f, pb.ServerAddress("127.0.0.1:8889"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: true}, time.Unix(0, 100))
+	defer ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: false}, time.Unix(0, 100))
+
+	// Wait for at least 2 SubscribeLocalMetadata attempts (initial + reconnect after ErrContentHidden).
+	deadline := time.Now().Add(5 * time.Second)
+	var since []int64
+	for time.Now().Before(deadline) {
+		peer.mu.Lock()
+		since = append([]int64(nil), peer.sinceNs...)
+		peer.mu.Unlock()
+		if len(since) >= 2 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if len(since) < 2 {
+		t.Fatalf("expected >=2 subscribe attempts, got %v", since)
+	}
+	if since[1] != 149 {
+		t.Fatalf("P1-REM-11 regression: reconnect SinceNs=%d (history=%v), want 149 so out-of-order hidden event at 150 is replayed", since[1], since)
+	}
+}
+
+// TestRegression_P1_ChunkStreamReaderSeekReturnsInitErr covers P1-REM-12:
+// ChunkStreamReader.Seek must return initErr (e.g. ErrLicenseDenied from manifest
+// resolution) so http.ServeContent never responds with HTTP 200 and 0 bytes.
+func TestRegression_P1_ChunkStreamReaderSeekReturnsInitErr(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(license.ReasonHeader, string(license.ReasonExpired))
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	fc := &staticLookupFilerClient{volHost: srv.URL[len("http://"):]}
+	chunks := []*filer_pb.FileChunk{
+		{FileId: "1,01", Offset: 0, Size: 100, IsChunkManifest: true},
+	}
+	reader := filer.NewChunkStreamReader(fc, chunks)
+	if _, err := reader.Seek(0, io.SeekEnd); !errors.Is(err, util_http.ErrLicenseDenied) {
+		t.Fatalf("P1-REM-12 regression: ChunkStreamReader.Seek returned err=%v, want ErrLicenseDenied", err)
+	}
+}
+
+type staticLookupFilerClient struct {
+	volHost string
+}
+
+func (c *staticLookupFilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(&staticLookupFilerGRPC{volHost: c.volHost})
+}
+func (c *staticLookupFilerClient) AdjustedUrl(loc *filer_pb.Location) string { return loc.Url }
+func (c *staticLookupFilerClient) GetDataCenter() string                     { return "" }
+
+type staticLookupFilerGRPC struct {
+	filer_pb.SeaweedFilerClient
+	volHost string
+}
+
+func (c *staticLookupFilerGRPC) LookupVolume(context.Context, *filer_pb.LookupVolumeRequest, ...grpc.CallOption) (*filer_pb.LookupVolumeResponse, error) {
+	return &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{
+		"1": {Locations: []*filer_pb.Location{{Url: c.volHost, PublicUrl: c.volHost}}},
+	}}, nil
 }

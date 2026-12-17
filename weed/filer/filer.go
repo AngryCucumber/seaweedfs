@@ -243,26 +243,43 @@ func (f *Filer) FinishBootstrap() error {
 // cut = now - LogFlushInterval falls on the previous UTC day) still bootstraps
 // cleanly against a peer whose earliest log is today's UTC day.
 func checkBootstrapLogCoverage(ctx context.Context, client filer_pb.SeaweedFilerClient, since time.Time) error {
+	const pageSize = uint32(1000)
 	listNames := func(dir string, dirsOnly bool) ([]string, error) {
-		stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{
-			Directory: dir,
-			Limit:     0,
-		})
-		if err != nil {
-			return nil, err
-		}
 		var names []string
+		startFrom := ""
 		for {
-			resp, err := stream.Recv()
-			if err == io.EOF {
-				return names, nil
-			}
+			stream, err := client.ListEntries(ctx, &filer_pb.ListEntriesRequest{
+				Directory:          dir,
+				StartFromFileName:  startFrom,
+				InclusiveStartFrom: false,
+				Limit:              pageSize,
+			})
 			if err != nil {
 				return nil, err
 			}
-			if resp.Entry != nil && (!dirsOnly || resp.Entry.IsDirectory) {
-				names = append(names, resp.Entry.Name)
+			var pageCount uint32
+			var lastName string
+			for {
+				resp, err := stream.Recv()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					return nil, err
+				}
+				if resp.Entry == nil {
+					continue
+				}
+				pageCount++
+				lastName = resp.Entry.Name
+				if !dirsOnly || resp.Entry.IsDirectory {
+					names = append(names, resp.Entry.Name)
+				}
 			}
+			if pageCount < pageSize || lastName == "" || lastName == startFrom {
+				return names, nil
+			}
+			startFrom = lastName
 		}
 	}
 
@@ -293,7 +310,11 @@ func checkBootstrapLogCoverage(ctx context.Context, client filer_pb.SeaweedFiler
 	// files when available so pruned same-day logs are caught too.
 	if earliestDay == since.UTC().Format("2006-01-02") || earliestDay == effectiveCut.Format("2006-01-02") {
 		fileNames, err := listNames(SystemLogDir+"/"+earliestDay, false)
-		if err == nil {
+		if err != nil {
+			if status.Code(err) != codes.NotFound && !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
+				return fmt.Errorf("list the peer's metadata log %s/%s: %v", SystemLogDir, earliestDay, err)
+			}
+		} else {
 			var earliestFile string
 			var earliestFileTime time.Time
 			for _, name := range fileNames {

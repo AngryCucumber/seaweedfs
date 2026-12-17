@@ -6,7 +6,9 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -243,5 +245,99 @@ func TestRegression_P0_RemoteGatewayRenameSameDestPreservesObject(t *testing.T) 
 	const movedKey = "rs1/shared-bkt/prefix/moved.txt"
 	if got, ok := memClient.objects[movedKey]; !ok || string(got) != "important-data" {
 		t.Fatalf("different-dest rename did not write %s: exists=%v data=%q", movedKey, ok, got)
+	}
+}
+
+// TestRegression_P1_MetadataProcessorSameTsAndCloseNeverAdvancePastDenied covers P1-REM-15:
+// 1. Two concurrent events with identical TsNs (one ErrLicenseDenied, one succeeding)
+//    must not collide in activeJobs or advance processedTsWatermark past the denied event.
+// 2. Calling Close() while a newer job completes must never advance processedTsWatermark
+//    past an aborted earlier ErrLicenseDenied job.
+func TestRegression_P1_MetadataProcessorSameTsAndCloseNeverAdvancePastDenied(t *testing.T) {
+	origInterval := licenseDeniedRetryInterval
+	licenseDeniedRetryInterval = 10 * time.Millisecond
+	defer func() { licenseDeniedRetryInterval = origInterval }()
+
+	// Part 1: Same-TsNs collision.
+	var allowA atomic.Bool
+	bDone := make(chan struct{})
+	cDone := make(chan struct{})
+	aDone := make(chan struct{})
+	var aOnce, bOnce, cOnce sync.Once
+
+	proc := NewMetadataProcessor(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		name := resp.EventNotification.NewEntry.Name
+		switch name {
+		case "a":
+			if !allowA.Load() {
+				return fmt.Errorf("denied: %w", util_http.ErrLicenseDenied)
+			}
+			aOnce.Do(func() { close(aDone) })
+			return nil
+		case "b":
+			bOnce.Do(func() { close(bDone) })
+			return nil
+		case "c":
+			cOnce.Do(func() { close(cDone) })
+			return nil
+		}
+		return nil
+	}, 8, 500)
+	defer proc.Close()
+
+	mkEv := func(name string, ts int64) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{
+			Directory: "/d",
+			TsNs:      ts,
+			EventNotification: &filer_pb.EventNotification{
+				NewParentPath: "/d",
+				NewEntry:      &filer_pb.Entry{Name: name},
+			},
+		}
+	}
+
+	proc.AddSyncJob(mkEv("a", 1000))
+	proc.AddSyncJob(mkEv("b", 1000)) // same TsNs as "a"!
+	proc.AddSyncJob(mkEv("c", 1001))
+	<-bDone
+	<-cDone
+	time.Sleep(25 * time.Millisecond)
+
+	if wm := proc.processedTsWatermark.Load(); wm >= 1000 {
+		t.Fatalf("P1-REM-15 regression (same-TsNs): watermark advanced to %d while event 'a' (TsNs=1000) is still denied", wm)
+	}
+	allowA.Store(true)
+	<-aDone
+
+	// Part 2: Close() race with newer job completing.
+	releaseLater := make(chan struct{})
+	laterStarted := make(chan struct{})
+	deniedStarted := make(chan struct{})
+	var dOnce, lOnce sync.Once
+
+	proc2 := NewMetadataProcessor(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if resp.EventNotification.NewEntry.Name == "denied" {
+			dOnce.Do(func() { close(deniedStarted) })
+			return fmt.Errorf("denied: %w", util_http.ErrLicenseDenied)
+		}
+		lOnce.Do(func() { close(laterStarted) })
+		<-releaseLater
+		return nil
+	}, 8, 500)
+
+	proc2.AddSyncJob(mkEv("denied", 1000))
+	proc2.AddSyncJob(mkEv("later", 2000))
+	<-deniedStarted
+	<-laterStarted
+
+	proc2.Close()
+	// Give denied job a moment to exit its retry loop and record abortedMinTs=1000,
+	// then let "later" return nil.
+	time.Sleep(15 * time.Millisecond)
+	close(releaseLater)
+	time.Sleep(25 * time.Millisecond)
+
+	if wm := proc2.processedTsWatermark.Load(); wm >= 1000 {
+		t.Fatalf("P1-REM-15 regression (Close race): watermark advanced to %d past aborted denied event (TsNs=1000)", wm)
 	}
 }

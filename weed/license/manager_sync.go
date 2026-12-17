@@ -184,10 +184,28 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 	}
 	m.clock = nextClock
 	m.syncDenyReasonLocked(now)
+	// Re-apply any connection changes (e.g., DisconnectNode) that arrived
+	// while m.mu was released for disk persistence so disconnected nodes are
+	// never stuck permanently Online: true.
+	connsChanged := false
+	nowCommit := m.now()
+	for k, e := range recovered.entries {
+		if e.Online && m.conns[k] == 0 {
+			if recovered.Disconnect(k.t, k.addr, nowCommit) {
+				connsChanged = true
+			}
+		}
+	}
+	for k := range m.conns {
+		if e := recovered.entries[k]; e == nil || !e.Online {
+			recovered.markOnline(k.t, k.addr, nowCommit)
+			connsChanged = true
+		}
+	}
 	m.ledger = recovered
 	m.ledgerEpoch, m.epochFor = nextEpoch, term+1
 	m.ledgerVer = nextLedgerVer
-	m.ledgerDirty, m.ledgerPending = false, true
+	m.ledgerDirty, m.ledgerPending = connsChanged, true
 	m.diskRev, m.diskLedgerVer, m.diskRepairSeq = m.rev, m.ledgerVer, m.clock.RepairSeq
 	st, rev := m.stateLocked(), m.rev
 	m.mu.Unlock()
@@ -401,46 +419,92 @@ func (m *Manager) commit(ctx context.Context, term, rev uint64, st *State, led *
 }
 
 func (m *Manager) adoptAhead(states []State) {
-	changed := false
-	now := m.now()
+	type parsedAhead struct {
+		state State
+		certs Certs
+	}
+	parsed := make([]parsedAhead, 0, len(states))
 	for _, s := range states {
 		certs, err := parseCertPair(m.trust, s.Newest, s.Prev)
 		if err != nil || certs.Newest == nil || certs.Newest.Claims.DeploymentID != s.ClusterID {
 			continue
 		}
-		m.mu.Lock()
-		clearedKept := false
-		if replace, err := m.certs.Compare(certs); err == nil && replace && (m.certs.Newest == nil || m.clusterID == s.ClusterID) {
-			if certs.Newest.SameBytes(m.certs.Newest) {
+		parsed = append(parsed, parsedAhead{state: s, certs: certs})
+	}
+	if len(parsed) == 0 {
+		return
+	}
+
+	now := m.now()
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.Lock()
+	nextClusterID, nextCerts, nextKey, nextClock := m.clusterID, m.certs, m.key, m.clock
+	clearKept := false
+	changed := false
+	repaired := false
+	for _, p := range parsed {
+		s, certs := p.state, p.certs
+		if replace, err := nextCerts.Compare(certs); err == nil && replace && (nextCerts.Newest == nil || nextClusterID == s.ClusterID) {
+			if certs.Newest.SameBytes(nextCerts.Newest) {
 				glog.Warningf("license: a peer holds previous certificate sequence %d under sequence %d; adopted it", certs.Prev.Claims.Sequence, certs.Newest.Claims.Sequence)
 			} else {
 				glog.Warningf("license: a peer holds license sequence %d; adopted it", certs.Newest.Claims.Sequence)
 				if len(s.InternalReadKey) == InternalKeySize {
-					m.key = append([]byte(nil), s.InternalReadKey...)
+					nextKey = append([]byte(nil), s.InternalReadKey...)
 				}
 			}
-			if m.kept.newest != "" {
-				m.kept = keptCerts{}
-				m.clock.RepairSeq = 0
-				clearedKept = true
+			if m.kept.newest != "" && !clearKept {
+				clearKept = true
+				nextClock.RepairSeq = 0
 			}
-			m.clusterID, m.certs = s.ClusterID, certs
-			m.bumpLocked()
+			nextClusterID, nextCerts = s.ClusterID, certs
 			changed = true
 		}
-		if m.clusterID == s.ClusterID && s.Clock.RepairSeq > m.clock.RepairSeq {
-			m.clock = m.clock.MergeWithCert(s.Clock, m.certs.Newest, now)
-			m.syncDenyReasonLocked(now)
-			changed = true
-		} else if clearedKept && m.certs.Newest != nil {
-			m.clock = m.clock.RepairOnImport(m.certs.Newest, now)
-			m.syncDenyReasonLocked(now)
+		if nextClusterID == s.ClusterID && s.Clock.RepairSeq > nextClock.RepairSeq {
+			merged := nextClock.MergeWithCert(s.Clock, nextCerts.Newest, now)
+			if merged != nextClock {
+				nextClock = merged
+				repaired = true
+			}
+		} else if clearKept && nextClock.RepairSeq == 0 && nextCerts.Newest != nil {
+			merged := nextClock.RepairOnImport(nextCerts.Newest, now)
+			if merged != nextClock {
+				nextClock = merged
+				repaired = true
+			}
 		}
+	}
+	if !changed && !repaired {
 		m.mu.Unlock()
+		return
+	}
+	led := m.snapshotLedgerLocked()
+	newestToWrite, prevToWrite := rawOf(nextCerts.Newest), rawOf(nextCerts.Prev)
+	if newestToWrite == "" && m.kept.newest != "" {
+		newestToWrite, prevToWrite = m.kept.newest, m.kept.prev
+	}
+	sf := m.buildStateFileLocked(nextClusterID, newestToWrite, prevToWrite, nextKey, nextClock, led)
+	m.lastClockSave = m.timeNow()
+	m.mu.Unlock()
+
+	if err := m.writeFile(sf); err != nil {
+		glog.Errorf("license: persist adopted state failed: %v", err)
+		return
+	}
+
+	m.mu.Lock()
+	m.clusterID, m.certs, m.key, m.clock = nextClusterID, nextCerts, nextKey, nextClock
+	if clearKept {
+		m.kept = keptCerts{}
 	}
 	if changed {
-		m.persistOrLog()
+		m.bumpLocked()
 	}
+	m.syncDenyReasonLocked(now)
+	m.diskRev, m.diskLedgerVer, m.diskRepairSeq = m.rev, led.LedgerVersion, m.clock.RepairSeq
+	m.mu.Unlock()
 }
 
 func (m *Manager) replicateLedger(term uint64) {
@@ -538,12 +602,20 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	// Fast path (>500x faster): steady-state push with identical verified certs & key.
 	now := m.now()
 	m.mu.Lock()
+	if from.Term < m.lastSyncTerm {
+		last := m.lastSyncTerm
+		m.mu.Unlock()
+		return State{}, errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
+	}
 	if in.Newest == rawOf(m.certs.Newest) && in.Prev == rawOf(m.certs.Prev) &&
-		(in.ClusterID == "" || in.ClusterID == m.clusterID) &&
+		(in.ClusterID == m.clusterID || (in.ClusterID == "" && in.Newest == "")) &&
 		(len(in.InternalReadKey) != InternalKeySize || bytes.Equal(m.key, in.InternalReadKey)) {
 		clock := m.clock.MergeWithCert(in.Clock, m.certs.Newest, now)
 		if clock.RepairSeq == m.clock.RepairSeq && m.isDurableLocked() {
 			m.clock = clock
+			if from.Term > m.lastSyncTerm {
+				m.lastSyncTerm = from.Term
+			}
 			m.syncDenyReasonLocked(now)
 			st := m.stateLocked()
 			m.mu.Unlock()
@@ -563,8 +635,16 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	// Write-ahead persist serialized by persistMu (concurrent duplicate sync waits for disk).
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
+	if err := m.checkSender(from); err != nil {
+		return State{}, err
+	}
 
 	m.mu.Lock()
+	if from.Term < m.lastSyncTerm {
+		last := m.lastSyncTerm
+		m.mu.Unlock()
+		return State{}, errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
+	}
 	nextClusterID := m.clusterID
 	nextCerts := m.certs
 	nextKey := m.key
@@ -634,7 +714,18 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 		}
 	}
 
+	if err := m.checkSender(from); err != nil {
+		return State{}, err
+	}
 	m.mu.Lock()
+	if from.Term < m.lastSyncTerm {
+		last := m.lastSyncTerm
+		m.mu.Unlock()
+		return State{}, errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
+	}
+	if from.Term > m.lastSyncTerm {
+		m.lastSyncTerm = from.Term
+	}
 	m.clusterID, m.certs, m.key, m.clock = nextClusterID, nextCerts, nextKey, nextClock
 	if clearKept {
 		m.kept = keptCerts{}
@@ -658,6 +749,9 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 	}
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
+	if err := m.checkSender(from); err != nil {
+		return err
+	}
 
 	m.mu.Lock()
 	switch {
@@ -672,9 +766,15 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 		if err := m.writeFile(sf); err != nil {
 			return err
 		}
+		if err := m.checkSender(from); err != nil {
+			return err
+		}
 		m.mu.Lock()
 		m.ledger = nextLedger
 		m.ledgerVer = in.LedgerVersion
+		if in.LedgerVersion.Term > m.ledgerEpoch {
+			m.epochFor = 0
+		}
 		m.ledgerDirty, m.ledgerPending = false, false
 		m.diskRev, m.diskLedgerVer, m.diskRepairSeq = m.rev, m.ledgerVer, m.clock.RepairSeq
 		m.mu.Unlock()

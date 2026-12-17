@@ -296,19 +296,23 @@ func licenseKeepsStoredContentWithMode(existing *filer.Entry, in *filer_pb.Entry
 		!proto.Equal(existing.Remote, in.RemoteEntry) {
 		return false
 	}
-	if len(existing.Md5) > 0 && (in.Attributes == nil || !bytes.Equal(existing.Md5, in.Attributes.Md5)) {
+	var inMd5 []byte
+	if in.Attributes != nil {
+		inMd5 = in.Attributes.Md5
+	}
+	if (len(existing.Md5) > 0 || len(inMd5) > 0) && !bytes.Equal(existing.Md5, inMd5) {
 		return false
 	}
-	if allowRead && !hasMetadataMutation(existing, in) {
-		// Under a valid license, if no metadata field changed, the caller's
-		// only requested change was clearing inline Content (e.g. a sparse
-		// zero write); do not resurrect old bytes.
+	if allowRead && !hasNonMtimeMetadataMutation(existing, in) {
+		// Under a valid license, if no non-Mtime metadata field changed (e.g.
+		// a POSIX sparse zero overwrite or ftruncate(0)+ftruncate(N) updating
+		// Mtime with empty Content), do not resurrect old inline bytes.
 		return false
 	}
 	return true
 }
 
-func hasMetadataMutation(existing *filer.Entry, in *filer_pb.Entry) bool {
+func hasNonMtimeMetadataMutation(existing *filer.Entry, in *filer_pb.Entry) bool {
 	if !bytes.Equal(existing.HardLinkId, in.HardLinkId) ||
 		existing.HardLinkCounter != in.HardLinkCounter ||
 		existing.Quota != in.Quota ||
@@ -328,9 +332,6 @@ func hasMetadataMutation(existing *filer.Entry, in *filer_pb.Entry) bool {
 		existing.SymlinkTarget != attr.SymlinkTarget ||
 		existing.Rdev != attr.Rdev ||
 		!slices.Equal(existing.GroupNames, attr.GroupName) {
-		return true
-	}
-	if attr.Mtime != 0 && existing.Mtime.Unix() != attr.Mtime {
 		return true
 	}
 	if attr.Crtime != 0 && existing.Crtime.Unix() != attr.Crtime {

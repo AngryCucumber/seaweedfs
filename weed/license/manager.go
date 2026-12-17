@@ -193,6 +193,7 @@ type Manager struct {
 
 	conns           map[ledgerKey]int
 	connInstance    map[ledgerKey]string
+	lastSyncTerm    uint64
 	rejectLogAt     time.Time
 	rejectsSinceLog int
 
@@ -311,8 +312,7 @@ func (m *Manager) applyLicenseFile(path string) error {
 		return nil
 	}
 	now := m.now()
-	m.ledger.ExpireGrace(now)
-	res, err := m.certs.CheckImport(c, m.clusterID, now, m.ledger.Usage())
+	res, err := m.certs.CheckImport(c, m.clusterID, now, m.ledger.UsageAt(now))
 	if err != nil {
 		return fmt.Errorf("-license.file %s: %v", path, err)
 	}
@@ -362,7 +362,7 @@ func (m *Manager) isDurableLocked() bool {
 func (m *Manager) snapshotLedgerLocked() LedgerSnapshot {
 	if m.ledgerDirty {
 		epoch := m.ledgerVer.Term
-		if m.epochFor != 0 {
+		if m.epochFor != 0 && m.ledgerEpoch > epoch {
 			epoch = m.ledgerEpoch
 		}
 		if epoch == 0 {
@@ -460,6 +460,9 @@ func ledgerEpochFor(seen LedgerVersion, term uint64) uint64 {
 }
 
 func nextLedgerVersion(cur LedgerVersion, term uint64) LedgerVersion {
+	if term < cur.Term {
+		term = cur.Term
+	}
 	if cur.Term == term {
 		return LedgerVersion{Term: term, Revision: cur.Revision + 1}
 	}
@@ -635,6 +638,10 @@ func (m *Manager) Import(raw []byte) (*ImportOutcome, error) {
 	now := m.now()
 
 	m.persistMu.Lock()
+	if !m.raft.IsLeader() || m.raft.Term() != term {
+		m.persistMu.Unlock()
+		return nil, errorf(CodeNotLeader, "lost leadership before importing certificate")
+	}
 	m.mu.Lock()
 	if m.ledger.ExpireGrace(now) > 0 {
 		m.ledgerDirty = true
@@ -678,6 +685,10 @@ func (m *Manager) Import(raw []byte) (*ImportOutcome, error) {
 		}
 	}
 
+	if !m.raft.IsLeader() || m.raft.Term() != term {
+		m.persistMu.Unlock()
+		return nil, errorf(CodeNotLeader, "lost leadership while persisting certificate")
+	}
 	m.mu.Lock()
 	if !res.Unchanged {
 		m.certs = nextCerts

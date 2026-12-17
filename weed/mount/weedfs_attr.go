@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"bytes"
 	"crypto/md5"
 	"os"
 	"syscall"
@@ -76,9 +77,17 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 			return fuse.EIO
 		}
 	}
+	var entryLocked bool
+	unlockEntry := func() {
+		if entryLocked {
+			fh.entryLock.Unlock()
+			entryLocked = false
+		}
+	}
 	if fh != nil {
 		fh.entryLock.Lock()
-		defer fh.entryLock.Unlock()
+		entryLocked = true
+		defer unlockEntry()
 	}
 
 	wormEnforced, wormEnabled := wfs.wormEnforcedForEntry(path, entry)
@@ -133,6 +142,29 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				entry.Content = padded
 				sum := md5.Sum(entry.Content)
 				entry.Attributes.Md5 = sum[:]
+			} else if size > maxInlineExtendBytes {
+				// Extending an inline file past maxInlineExtendBytes: promote
+				// the inline prefix to a regular chunk so trailing bytes form a
+				// standard sparse hole instead of leaving len(Content)<FileSize
+				// with a stale MD5.
+				inlineBytes := append([]byte(nil), entry.Content...)
+				unlockEntry()
+				chunk, uploadErr := wfs.saveDataAsChunk(path)(bytes.NewReader(inlineBytes), path.Name(), 0, time.Now().UnixNano())
+				if uploadErr != nil {
+					glog.Warningf("%v setattr promote inline content: %v", path, uploadErr)
+					return fuse.EIO
+				}
+				if fh != nil {
+					fh.entryLock.Lock()
+					entryLocked = true
+					entry = fh.GetEntry().GetEntry()
+				}
+				entry.Content = nil
+				entry.Attributes.Md5 = nil
+				entry.Chunks = append(entry.Chunks, chunk)
+				if fh != nil {
+					fh.setTruncatedChunks(entry.Chunks)
+				}
 			}
 		}
 		if size == 0 {

@@ -648,3 +648,301 @@ func TestRegression_P0_ApplySyncClearsKeptAndRepairSeqOnTrustRootMigration(t *te
 		}
 	}
 }
+
+// TestRegression_P1_ApplyLicenseFilePreservesLedgerVersionImmutability covers P1-REG-1:
+// Starting with -license.file against expired grace entries must succeed WITHOUT
+// mutating the persisted ledger under the same LedgerVersion, so a subsequent
+// SyncLedger from the leader at that version never fails with "differs from the local copy".
+func TestRegression_P1_ApplyLicenseFilePreservesLedgerVersionImmutability(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2")
+	c.start("m1", nil)
+	now := c.now.Load()
+
+	// Seed m2's state.json with LedgerVersion 1/2 containing 2 expired offline nodes.
+	mdir := t.TempDir()
+	if _, err := InitState(mdir, testDeployment); err != nil {
+		t.Fatal(err)
+	}
+	c.dirs["m2"] = mdir
+	entries := []LedgerEntry{
+		{Address: "v1:8080", Type: NodeVolumeServer, LastSeen: now - LedgerGraceSeconds - 3600, Online: false},
+		{Address: "v2:8080", Type: NodeVolumeServer, LastSeen: now - LedgerGraceSeconds - 3600, Online: false},
+	}
+	st := &stateFile{
+		ClusterID: testDeployment,
+		Ledger:    &LedgerSnapshot{LedgerVersion: LedgerVersion{Term: 1, Revision: 2}, Entries: entries},
+	}
+	if err := writeStateFile(filepath.Join(mdir, StateDirName, StateFileName), st); err != nil {
+		t.Fatal(err)
+	}
+	licFile := filepath.Join(t.TempDir(), "lic.jws")
+	if err := os.WriteFile(licFile, certRaw(t, 1, withLimits(3, 1, 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	m2 := c.start("m2", func(opt *ManagerOption) {
+		opt.LicenseFile = licFile
+	})
+	c.mu.Lock()
+	c.leader = "m1"
+	c.term = 1
+	c.mu.Unlock()
+
+	if err := m2.ApplyLedgerSync(LeaderInfo{Address: "m1", Term: 1}, LedgerSnapshot{
+		LedgerVersion: LedgerVersion{Term: 1, Revision: 2},
+		Entries:       entries,
+	}); err != nil {
+		t.Fatalf("P1-REG-1 regression: ApplyLedgerSync at version 1/2 failed after -license.file startup: %v", err)
+	}
+}
+
+// TestRegression_P1_AdoptAheadWriteAheadAndPersistMuSerialized covers P1-REM-1:
+// adoptAhead must serialize under persistMu and write-ahead persist before mutating
+// memory or bumping StateVersion.
+func TestRegression_P1_AdoptAheadWriteAheadAndPersistMuSerialized(t *testing.T) {
+	c := newFakeCluster(t, "m1")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	vBefore := c.m("m1").StateVersion()
+
+	origWrite := writeState
+	writeState = func(string, *stateFile) error { return errors.New("ENOSPC") }
+	defer func() { writeState = origWrite }()
+
+	seq3 := mustCert(t, func(cl map[string]interface{}) {
+		cl["sequence"] = 3
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 10, "max_filers": 2}
+	})
+	c.m("m1").adoptAhead([]State{{
+		ClusterID:       testDeployment,
+		Newest:          seq3.Raw(),
+		InternalReadKey: c.m("m1").State().InternalReadKey,
+	}})
+
+	if c.m("m1").Status().Newest.Sequence != 1 || c.m("m1").StateVersion() != vBefore {
+		t.Fatalf("P1-REM-1 regression: adoptAhead mutated memory/StateVersion despite ENOSPC (seq=%d ver=%d->%d)",
+			c.m("m1").Status().Newest.Sequence, vBefore, c.m("m1").StateVersion())
+	}
+}
+
+// TestRegression_P1_SnapshotLedgerVersionNeverRegressesAndFollowerCannotMutate covers P1-REM-2:
+// After leading term 1 (epochFor=2, ledgerEpoch=1) and stepping down to receive
+// term-2 ledger (2,1), snapshotLedgerLocked must never regress LedgerVersion back
+// to (1,1), and follower AdmitNode/ReleaseNode must fail.
+func TestRegression_P1_SnapshotLedgerVersionNeverRegressesAndFollowerCannotMutate(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step m1 down; m2 wins term 2 and syncs ledger version (2,1) to m1.
+	c.mu.Lock()
+	c.leader = "m2"
+	c.term = 2
+	c.mu.Unlock()
+	if err := c.m("m1").ApplyLedgerSync(LeaderInfo{Address: "m2", Term: 2}, LedgerSnapshot{
+		LedgerVersion: LedgerVersion{Term: 2, Revision: 1},
+		Entries:       []LedgerEntry{{Address: "v1:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: false}},
+	}); err != nil {
+		t.Fatalf("ApplyLedgerSync (2,1): %v", err)
+	}
+
+	// Follower m1 must refuse AdmitNode and ReleaseNode.
+	if err := c.m("m1").AdmitNode(NodeVolumeServer, "v2:8080", "i2"); err == nil {
+		t.Fatal("follower AdmitNode unexpectedly succeeded")
+	}
+	if err := c.m("m1").ReleaseNode("v1:8080"); err == nil {
+		t.Fatal("follower ReleaseNode unexpectedly succeeded")
+	}
+
+	// Even if ledgerDirty were set, snapshotLedgerLocked must advance monotonically (never regress to Term 1).
+	c.m("m1").mu.Lock()
+	c.m("m1").ledgerDirty = true
+	snap := c.m("m1").snapshotLedgerLocked()
+	c.m("m1").mu.Unlock()
+	if snap.LedgerVersion.Term < 2 || !(LedgerVersion{Term: 2, Revision: 1}).Less(snap.LedgerVersion) {
+		t.Fatalf("P1-REM-2 regression: snapshotLedgerLocked regressed LedgerVersion to %+v (want > {2 1})", snap.LedgerVersion)
+	}
+}
+
+// TestRegression_P1_ReconcilePreservesDisconnectDuringDiskWrite covers P1-REM-3:
+// A DisconnectNode arriving while reconcileLocked released m.mu during writeFile
+// must not be overwritten with Online: true.
+func TestRegression_P1_ReconcilePreservesDisconnectDuringDiskWrite(t *testing.T) {
+	c := newFakeCluster(t, "m1")
+	c.startAll()
+	c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.m("m1").AdmitNode(NodeVolumeServer, "v1:8080", "inst1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Intercept writeState during the next reconcile to fire DisconnectNode concurrently.
+	origWrite := writeState
+	var fired atomic.Bool
+	writeState = func(p string, s *stateFile) error {
+		if fired.CompareAndSwap(false, true) {
+			c.m("m1").DisconnectNode(NodeVolumeServer, "v1:8080")
+		}
+		return origWrite(p, s)
+	}
+	defer func() { writeState = origWrite }()
+
+	c.elect("m1")
+	snap := c.m("m1").Ledger()
+	for _, e := range snap.Entries {
+		if e.Address == "v1:8080" && e.Online {
+			t.Fatalf("P1-REM-3 regression: v1:8080 remained permanently Online=true after DisconnectNode during reconcile writeFile")
+		}
+	}
+	// ReleaseNode must now succeed (not fail with NODE_ONLINE).
+	if err := c.m("m1").ReleaseNode("v1:8080"); err != nil {
+		t.Fatalf("P1-REM-3 regression: ReleaseNode failed on disconnected node: %v", err)
+	}
+}
+
+// TestRegression_P1_ApplySyncAndImportFencedByTermInsidePersistMu covers P1-REM-4:
+// A delayed old-term ApplySync waiting on persistMu must not overwrite a newer term's
+// InternalReadKey, and a deposed leader's Import must fail once it loses leadership.
+func TestRegression_P1_ApplySyncAndImportFencedByTermInsidePersistMu(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2", "m3")
+	c.startAll()
+	term1 := c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold m3.persistMu to simulate a delayed term-1 ApplySync racing with term-2 failover.
+	keyTerm1 := append([]byte(nil), c.m("m1").State().InternalReadKey...)
+	keyTerm2 := newInternalKey()
+	stTerm1 := c.m("m1").State()
+	stTerm1.InternalReadKey = keyTerm1
+
+	// Advance cluster to term 2 led by m2 and deliver term-2 key to m3.
+	c.mu.Lock()
+	c.leader = "m2"
+	c.term = term1 + 1
+	term2 := c.term
+	c.mu.Unlock()
+
+	stTerm2 := stTerm1
+	stTerm2.InternalReadKey = keyTerm2
+	if _, err := c.m("m3").ApplySync(LeaderInfo{Address: "m2", Term: term2}, stTerm2); err != nil {
+		t.Fatalf("term-2 ApplySync failed: %v", err)
+	}
+
+	// Now a delayed term-1 ApplySync arrives (or even if raft.Leader/Term momentarily
+	// pointed back to m1 at term1, lastSyncTerm blocks lower term).
+	if _, err := c.m("m3").ApplySync(LeaderInfo{Address: "m1", Term: term1}, stTerm1); err == nil {
+		t.Fatal("P1-REM-4 regression: delayed term-1 ApplySync succeeded after term-2 sync")
+	}
+	if string(c.m("m3").State().InternalReadKey) != string(keyTerm2) {
+		t.Fatal("P1-REM-4 regression: delayed term-1 ApplySync overwrote term-2 InternalReadKey")
+	}
+
+	// Deposed leader m1 blocked on persistMu during Import must reject with CodeNotLeader.
+	c.mu.Lock()
+	c.leader = "m1"
+	c.term++
+	term3 := c.term
+	c.mu.Unlock()
+	c.m("m1").reconcile(term3)
+
+	c.m("m1").persistMu.Lock()
+	importErrCh := make(chan error, 1)
+	go func() {
+		_, err := c.m("m1").Import(certRaw(t, 2, withLimits(3, 10, 2)))
+		importErrCh <- err
+	}()
+	// Wait briefly until Import reaches persistMu.Lock, then depose m1 to term4.
+	time.Sleep(15 * time.Millisecond)
+	c.mu.Lock()
+	c.leader = "m2"
+	c.term++
+	c.mu.Unlock()
+	c.m("m1").persistMu.Unlock()
+
+	err := <-importErrCh
+	if codeOf(err) != CodeNotLeader {
+		t.Fatalf("P1-REM-4 regression: deposed leader Import returned %v, want CodeNotLeader", err)
+	}
+	if c.m("m1").Status().Newest.Sequence != 1 {
+		t.Fatalf("P1-REM-4 regression: deposed leader Import mutated local seq to %d", c.m("m1").Status().Newest.Sequence)
+	}
+}
+
+// TestRegression_P1_NodeApplyCacheNeverOverwrittenOutOfOrder covers P1-REM-5:
+// Concurrent Node.Apply calls switching clusters must never persist a stale older
+// cluster's valid certificate over the latest cluster state in license-cache.json.
+func TestRegression_P1_NodeApplyCacheNeverOverwrittenOutOfOrder(t *testing.T) {
+	trust := testTrust(t)
+	cachePath := filepath.Join(t.TempDir(), "license-cache.json")
+	n := NewNode(trust, cachePath)
+	now := int64(t2026 + 3600)
+	n.clock.timeNow = func() time.Time { return time.Unix(now, 0) }
+
+	validCert := certWith(t, 1, t2026, t2027, FeatureDataRead)
+	otherCluster := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+	// Hold cacheMu so goroutine 1 (cluster A, valid cert) updates memory and blocks
+	// before persisting, while goroutine 2 (cluster B, no cert) updates memory afterward.
+	n.cacheMu.Lock()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		n.Apply(&Update{
+			ClusterID:         testDeployment,
+			NewestCertificate: validCert.Raw(),
+			MasterNowUnixMs:   now * 1000,
+		})
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		n.mu.Lock()
+		gotA := n.clusterID == testDeployment && n.certs.Newest != nil
+		n.mu.Unlock()
+		if gotA || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Goroutine 2 switches to cluster B (dropping cluster A's cert) before cacheMu unlocks.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		n.Apply(&Update{
+			ClusterID:       otherCluster,
+			MasterNowUnixMs: now * 1000,
+		})
+	}()
+	deadline = time.Now().Add(time.Second)
+	for {
+		n.mu.Lock()
+		gotB := n.clusterID == otherCluster && n.certs.Newest == nil
+		n.mu.Unlock()
+		if gotB || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Release cacheMu so both persistCache calls drain in arbitrary order.
+	n.cacheMu.Unlock()
+	wg.Wait()
+
+	// Reload from cachePath on a fresh Node: must see cluster B with NO valid cert!
+	reloaded := NewNode(trust, cachePath)
+	reloaded.clock.timeNow = func() time.Time { return time.Unix(now, 0) }
+	if ok, _ := reloaded.Guard().AllowRead(); ok {
+		t.Fatal("P1-REM-5 regression: stale cluster A valid cert overwrote cluster B in license-cache.json")
+	}
+}

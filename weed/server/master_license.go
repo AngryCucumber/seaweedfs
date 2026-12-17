@@ -78,30 +78,48 @@ func (r masterRaft) Term() uint64 {
 	return 0
 }
 
+func parseValidPort(s string) (uint16, error) {
+	p, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || p == 0 {
+		return 0, fmt.Errorf("invalid port %q", s)
+	}
+	return uint16(p), nil
+}
+
 func safeMasterGrpcAddress(addr string) (string, error) {
 	if addr == "" {
 		return "", errors.New("empty master address")
-	}
-	if i := strings.LastIndex(addr, ":"); i > 0 && i+1 < len(addr) {
-		ports := addr[i+1:]
-		if dot := strings.LastIndex(ports, "."); dot >= 0 {
-			host := strings.TrimPrefix(strings.TrimSuffix(addr[:i], "]"), "[")
-			grpcPort := ports[dot+1:]
-			if _, err := strconv.ParseUint(grpcPort, 10, 16); err != nil {
-				return "", fmt.Errorf("invalid grpc port in %q: %w", addr, err)
-			}
-			return net.JoinHostPort(host, grpcPort), nil
-		}
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", fmt.Errorf("invalid master address %q: %w", addr, err)
 	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
+	if host == "" {
+		return "", fmt.Errorf("empty host in master address %q", addr)
+	}
+	if dot := strings.LastIndex(portStr, "."); dot >= 0 {
+		httpPart := portStr[:dot]
+		grpcPart := portStr[dot+1:]
+		if httpPart != "" && httpPart != "0" {
+			if _, err := parseValidPort(httpPart); err != nil {
+				return "", fmt.Errorf("invalid http port in %q: %w", addr, err)
+			}
+		}
+		grpcPort, err := parseValidPort(grpcPart)
+		if err != nil {
+			return "", fmt.Errorf("invalid grpc port in %q: %w", addr, err)
+		}
+		return net.JoinHostPort(host, strconv.Itoa(int(grpcPort))), nil
+	}
+	port, err := parseValidPort(portStr)
 	if err != nil {
 		return "", fmt.Errorf("invalid port in %q: %w", addr, err)
 	}
-	return util.JoinHostPort(host, int(port)+10000), nil
+	grpcPort := int(port) + 10000
+	if grpcPort > 65535 {
+		return "", fmt.Errorf("grpc port overflow for %q", addr)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(grpcPort)), nil
 }
 
 func (r masterRaft) Membership() (license.Membership, error) {
@@ -193,7 +211,7 @@ type masterPeers struct {
 
 func (p masterPeers) call(peer string, fn func(client master_pb.SeaweedClient) error) error {
 	grpcAddr := peer
-	if _, _, err := net.SplitHostPort(grpcAddr); err != nil {
+	if _, portStr, err := net.SplitHostPort(grpcAddr); err != nil || func() bool { _, pErr := parseValidPort(portStr); return pErr != nil }() {
 		// Fallback for callers passing a SeaweedFS ServerAddress ("host:http.grpc")
 		// without terminating the process via pb.ServerToGrpcAddress's glog.Fatalf.
 		var convErr error

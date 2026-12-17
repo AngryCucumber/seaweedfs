@@ -168,18 +168,15 @@ func (wfs *WFS) invalidateHandle(filePath util.FullPath, entry *filer_pb.Entry) 
 			// Recreate dirty pages and discard uncommitted metadata
 			fh.dirtyPages.Destroy()
 			fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
-			fh.dirtyMetadata = false
 
-			// Update handle entry. SetEntry replaces the entry and its
-			// chunk group, which uploads add to under the read lock
-			// (addUploadedChunk).
-			if status == fuse.OK {
-				fh.entryLock.Lock()
-				if fh.GetEntry().GetEntry() != newEntry {
-					fh.SetEntry(newEntry)
-				}
-				fh.entryLock.Unlock()
+			// Update handle entry and clear dirtyMetadata under entryLock so
+			// concurrent AcquireFileHandle/Lookup readers never race on either.
+			fh.entryLock.Lock()
+			fh.dirtyMetadata = false
+			if status == fuse.OK && fh.GetEntry().GetEntry() != newEntry {
+				fh.SetEntry(newEntry)
 			}
+			fh.entryLock.Unlock()
 		}
 	}
 }
