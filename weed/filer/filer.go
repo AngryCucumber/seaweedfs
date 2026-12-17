@@ -297,12 +297,15 @@ func checkBootstrapLogCoverage(ctx context.Context, client filer_pb.SeaweedFiler
 			var earliestFile string
 			var earliestFileTime time.Time
 			for _, name := range fileNames {
-				t, parseErr := time.Parse("2006-01-02/15-04", earliestDay+"/"+name)
+				// Real metadata log files are named "HH-MM.%08x" (filer_notify.go:97),
+				// matching filer_notify_read.go:204 which strips the suffix via FileNameBase.
+				hourMinute := util.FileNameBase(name)
+				t, parseErr := time.Parse("2006-01-02/15-04", earliestDay+"/"+hourMinute)
 				if parseErr != nil {
 					continue
 				}
-				if earliestFile == "" || name < earliestFile {
-					earliestFile = name
+				if earliestFile == "" || hourMinute < earliestFile {
+					earliestFile = hourMinute
 					earliestFileTime = t
 				}
 			}

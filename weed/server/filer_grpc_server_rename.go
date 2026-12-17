@@ -22,6 +22,9 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	if err := fs.filer.CanRename(oldParent, newParent, req.OldName); err != nil {
 		return nil, err
 	}
+	if err := fs.licenseCanRename(oldParent, req.OldName, newParent, req.NewName); err != nil {
+		return nil, err
+	}
 
 	ctx, err := fs.filer.BeginTransaction(ctx)
 	if err != nil {
@@ -56,6 +59,9 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
 	if err := fs.filer.CanRename(oldParent, newParent, req.OldName); err != nil {
+		return err
+	}
+	if err := fs.licenseCanRename(oldParent, req.OldName, newParent, req.NewName); err != nil {
 		return err
 	}
 

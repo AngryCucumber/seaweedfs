@@ -245,22 +245,51 @@ func (c ClockState) RepairOnImport(imported *Certificate, now int64) ClockState 
 	return c
 }
 
-// Merge applies a peer's clock state:
-//   - a newer repair lowers the watermark ONLY when in.Watermark <= now
-//     (issued_at <= local now, preventing future-issued renewals from erasing
-//     CLOCK_SUSPECT on a rolled-back master); otherwise a suspect local master
-//     keeps its high watermark while a healthy master caps at local now.
-//   - the same repair keeps the higher watermark, capped at local now so peer
-//     clock skew ahead of local now never induces CLOCK_SUSPECT.
+// Merge applies a peer's clock state without an accompanying certificate:
+//   - a newer repair lowers the watermark ONLY when in.Watermark <= now; if a
+//     suspect local master cannot accept the repair yet (in.Watermark > now),
+//     it keeps both its high watermark AND its old RepairSeq so a future retry
+//     after fixing the clock is never permanently burned.
+//   - a healthy local master caps an ahead peer's watermark at local now so
+//     peer clock skew ahead of local now never induces CLOCK_SUSPECT.
+//   - the same repair keeps the higher watermark, capped at local now.
 //   - an older repair is ignored.
 func (c ClockState) Merge(in ClockState, now int64) ClockState {
+	return c.MergeWithCert(in, nil, now)
+}
+
+// MergeWithCert applies a peer's clock state alongside the peer's verified
+// newest certificate (when present). If in.RepairSeq matches cert.Sequence,
+// cert.Claims.IssuedAt (not the leader's ticking in.Watermark) decides whether
+// the repair certificate was issued at or before local now, so normal NTP skew
+// behind the leader never blocks a valid clock repair.
+func (c ClockState) MergeWithCert(in ClockState, cert *Certificate, now int64) ClockState {
 	switch {
 	case in.RepairSeq > c.RepairSeq:
+		if cert != nil && in.RepairSeq == cert.Claims.Sequence {
+			if cert.Claims.IssuedAt <= now {
+				wm := in.Watermark
+				if wm > now {
+					wm = now
+				}
+				if wm < cert.Claims.IssuedAt {
+					wm = cert.Claims.IssuedAt
+				}
+				return ClockState{Watermark: wm, RepairSeq: in.RepairSeq}
+			}
+			if c.Suspect(now) {
+				// Future-issued certificate relative to rolled-back local clock:
+				// preserve CLOCK_SUSPECT without burning RepairSeq.
+				return c
+			}
+			return ClockState{Watermark: now, RepairSeq: in.RepairSeq}
+		}
 		if in.Watermark <= now {
 			return in
 		}
 		if c.Suspect(now) {
-			return ClockState{Watermark: c.Watermark, RepairSeq: in.RepairSeq}
+			// Do not burn RepairSeq when refusing a high-watermark repair.
+			return c
 		}
 		return ClockState{Watermark: now, RepairSeq: in.RepairSeq}
 	case in.RepairSeq == c.RepairSeq:

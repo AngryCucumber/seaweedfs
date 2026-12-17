@@ -1,6 +1,8 @@
 package filer_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"net/http"
@@ -14,6 +16,9 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/master_pb"
+	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -74,5 +79,138 @@ func TestCounterexample_DataPath_P1_3_ViewFromChunksNilPanicOnManifestDenied(t *
 		t.Fatal("precondition: expected manifest error")
 	} else if !errors.Is(err, errors.New("")) && err != nil {
 		_ = filer.ViewFromChunks(lookup, chunks, 0, 100)
+	}
+}
+
+// TestRegression_P0_CanRenameBlocksRootAndNormalizesDirBucketsPath covers P0-REG-2
+// (root "/" self-move into "/etc" or any child) and DirBucketsPath normalization
+// (nested "/custom/buckets" ancestor moves, trailing slash "/buckets/", and empty DirBucketsPath).
+func TestRegression_P0_CanRenameBlocksRootAndNormalizesDirBucketsPath(t *testing.T) {
+	f := &filer.Filer{DirBucketsPath: "/buckets"}
+	if err := f.CanRename(util.FullPath("/"), util.FullPath("/etc"), ""); err == nil {
+		t.Fatal("P0-REG-2 regression: CanRename(\"/\", \"/etc\", \"\") allowed moving root directory into /etc")
+	}
+	if err := f.CanRename(util.FullPath("/"), util.FullPath("/data"), ""); err == nil {
+		t.Fatal("P0-REG-2 regression: CanRename(\"/\", \"/data\", \"\") allowed moving root directory")
+	}
+	if err := f.CanRename(util.FullPath("/"), util.FullPath("/etc"), "buckets"); err == nil {
+		t.Fatal("CanRename(\"/\", \"/etc\", \"buckets\") must block moving buckets root")
+	}
+
+	// Nested DirBucketsPath: moving ancestor "/custom" would move the entire buckets tree.
+	nested := &filer.Filer{DirBucketsPath: "/custom/buckets"}
+	if err := nested.CanRename(util.FullPath("/"), util.FullPath("/etc"), "custom"); err == nil {
+		t.Fatal("CanRename must block moving ancestor of nested DirBucketsPath (/custom/buckets)")
+	}
+	if err := nested.CanRename(util.FullPath("/custom/buckets"), util.FullPath("/etc"), "prod"); err == nil {
+		t.Fatal("CanRename must block moving bucket out of nested DirBucketsPath")
+	}
+
+	// Trailing slash in DirBucketsPath must not break bucket detection.
+	trailing := &filer.Filer{DirBucketsPath: "/buckets/"}
+	if got := trailing.DetectBucket(util.FullPath("/buckets/prod/a.txt")); got != "prod" {
+		t.Fatalf("DetectBucket with trailing slash DirBucketsPath got %q, want %q", got, "prod")
+	}
+	if err := trailing.CanRename(util.FullPath("/buckets"), util.FullPath("/etc"), "prod"); err == nil {
+		t.Fatal("CanRename with trailing slash DirBucketsPath must block moving bucket into /etc")
+	}
+
+	// Empty DirBucketsPath must return no bucket and allow normal non-bucket renames.
+	empty := &filer.Filer{DirBucketsPath: ""}
+	if got := empty.DetectBucket(util.FullPath("/data/a.txt")); got != "" {
+		t.Fatalf("DetectBucket with empty DirBucketsPath got %q, want empty", got)
+	}
+	if err := empty.CanRename(util.FullPath("/dir1"), util.FullPath("/dir2"), "file.txt"); err != nil {
+		t.Fatalf("CanRename with empty DirBucketsPath unexpectedly blocked normal rename: %v", err)
+	}
+}
+
+// TestRegression_P0_BootstrapIntraDayCheckParsesRealLogFilenames covers P0-REG-5:
+// real metadata log files are named "HH-MM.%08x" (e.g. "14-30.1234abcd").
+// checkBootstrapLogCoverage must strip the signature suffix before time.Parse so
+// same-day log pruning is actually detected.
+func TestRegression_P0_BootstrapIntraDayCheckParsesRealLogFilenames(t *testing.T) {
+	peer, addr := startBootstrapPeer(t)
+	peer.mu.Lock()
+	peer.logDays = []string{"2026-12-08"}
+	peer.logFiles = map[string][]string{
+		"2026-12-08": {"14-30.1234abcd", "15-00.5678ef01"},
+	}
+	peer.mu.Unlock()
+
+	store := &leveldb.LevelDBStore{}
+	if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+
+	f := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), pb.ServerAddress("127.0.0.1:8889"), "", "", "", "", 0, nil)
+	f.SetStore(store)
+
+	// Cut is 10:00:00Z, but peer's earliest log file on 2026-12-08 is 14-30.1234abcd (4.5h later).
+	cut := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	err := f.MaybeBootstrapFromOnePeer(context.Background(), pb.ServerAddress("127.0.0.1:8889"), []*master_pb.ClusterNodeUpdate{
+		{Address: string(addr)},
+	}, cut)
+	if err == nil {
+		t.Fatal("P0-REG-5 regression: MaybeBootstrapFromOnePeer accepted pruned same-day logs (earliest 14-30.1234abcd > cut 10:00:00Z)")
+	}
+}
+
+type staticLookupMasterClient struct {
+	fn wdclient.LookupFileIdFunctionType
+}
+
+func (s staticLookupMasterClient) GetLookupFileIdFunction() wdclient.LookupFileIdFunctionType {
+	return s.fn
+}
+
+// TestRegression_P0_UntruncatedCorruptGzipDoesNotStreamResumeCorruptData covers P0-REM-2:
+// When replica 1 serves an untruncated gzip payload whose CRC32 fails after emitting
+// corrupt bytes, ReadUrlAsStreamWithHeader must return retryable=false so
+// StreamContent / retriedStreamFetchChunkData fails with an error instead of
+// resuming from replica 2 past the corrupt prefix and returning err==nil.
+func TestRegression_P0_UntruncatedCorruptGzipDoesNotStreamResumeCorruptData(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	goodPayload := bytes.Repeat([]byte("GOOD"), 64) // 256 bytes
+	badPayload := bytes.Repeat([]byte("BAD!"), 64)  // 256 bytes
+
+	gzipBytes := func(p []byte) []byte {
+		var b bytes.Buffer
+		gw := gzip.NewWriter(&b)
+		_, _ = gw.Write(p)
+		_ = gw.Close()
+		return b.Bytes()
+	}
+	goodGzip := gzipBytes(goodPayload)
+	corruptGzip := gzipBytes(badPayload)
+	// Flip a bit in the trailing CRC32 so gzip emits all 256 bytes of badPayload
+	// before returning gzip.ErrChecksum on Read.
+	corruptGzip[len(corruptGzip)-6] ^= 0xff
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		if r.URL.Path == "/corrupt" {
+			_, _ = w.Write(corruptGzip)
+			return
+		}
+		_, _ = w.Write(goodGzip)
+	}))
+	defer srv.Close()
+
+	mc := staticLookupMasterClient{
+		fn: func(string) ([]string, error) {
+			return []string{srv.URL + "/corrupt", srv.URL + "/good"}, nil
+		},
+	}
+	chunks := []*filer_pb.FileChunk{
+		{FileId: "1,01", Offset: 0, Size: uint64(len(goodPayload)), IsCompressed: true},
+	}
+
+	var out bytes.Buffer
+	err := filer.StreamContent(mc, &out, chunks, 0, int64(len(goodPayload)))
+	if err == nil {
+		t.Fatalf("P0-REM-2 regression: StreamContent returned err==nil after corrupt untruncated gzip replica; out=%q", out.String()[:min(32, out.Len())])
 	}
 }

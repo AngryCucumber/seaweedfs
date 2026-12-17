@@ -1,14 +1,23 @@
 package command
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net"
+	"sync"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
+	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
-	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type spySyncSink struct {
@@ -63,5 +72,176 @@ func TestCounterexample_Command_P1_2_FilerSyncRetryDeletesTargetFile(t *testing.
 
 	if len(sp.deletedKeys) > 0 {
 		t.Fatalf("COUNTEREXAMPLE [DataPath P1-2]: retrying update event after ErrLicenseDenied DELETED target keys %v!", sp.deletedKeys)
+	}
+}
+
+type stubRemoteGatewayFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+}
+
+func (s *stubRemoteGatewayFiler) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+type memRemoteStorageClient struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	ops     []string
+}
+
+func (c *memRemoteStorageClient) key(loc *remote_pb.RemoteStorageLocation) string {
+	return loc.Name + "/" + loc.Bucket + loc.Path
+}
+func (c *memRemoteStorageClient) Traverse(*remote_pb.RemoteStorageLocation, remote_storage.VisitFunc) error {
+	return nil
+}
+func (c *memRemoteStorageClient) ReadFile(*remote_pb.RemoteStorageLocation, int64, int64) ([]byte, error) {
+	return nil, nil
+}
+func (c *memRemoteStorageClient) WriteDirectory(*remote_pb.RemoteStorageLocation, *filer_pb.Entry) error {
+	return nil
+}
+func (c *memRemoteStorageClient) RemoveDirectory(*remote_pb.RemoteStorageLocation) error {
+	return nil
+}
+func (c *memRemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, entry *filer_pb.Entry, r io.Reader) (*filer_pb.RemoteEntry, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := c.key(loc)
+	c.objects[k] = data
+	c.ops = append(c.ops, "WRITE:"+k)
+	return &filer_pb.RemoteEntry{StorageName: loc.Name, RemoteSize: int64(len(data)), RemoteMtime: entry.Attributes.Mtime}, nil
+}
+func (c *memRemoteStorageClient) UpdateFileMetadata(*remote_pb.RemoteStorageLocation, *filer_pb.Entry, *filer_pb.Entry) error {
+	return nil
+}
+func (c *memRemoteStorageClient) DeleteFile(loc *remote_pb.RemoteStorageLocation) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := c.key(loc)
+	delete(c.objects, k)
+	c.ops = append(c.ops, "DELETE:"+k)
+	return nil
+}
+func (c *memRemoteStorageClient) ListBuckets() ([]*remote_storage.Bucket, error) { return nil, nil }
+func (c *memRemoteStorageClient) CreateBucket(string) error                       { return nil }
+func (c *memRemoteStorageClient) DeleteBucket(string) error                       { return nil }
+
+type memRemoteStorageMaker struct {
+	client *memRemoteStorageClient
+}
+
+func (m *memRemoteStorageMaker) HasBucket() bool { return true }
+func (m *memRemoteStorageMaker) Make(*remote_pb.RemoteConf) (remote_storage.RemoteStorageClient, error) {
+	return m.client, nil
+}
+
+// TestRegression_P0_RemoteGatewayRenameSameDestPreservesObject covers P0-REG-4:
+// When two filer buckets map to the same remote (Name, Bucket, Path) prefix and an
+// entry is renamed across them so oldDest == newDest, makeBucketedEventProcessor
+// must NOT delete the remote object after writing (or skipping already-synced) newDest.
+// Renames to a genuinely different remote destination must still delete oldDest.
+func TestRegression_P0_RemoteGatewayRenameSameDestPreservesObject(t *testing.T) {
+	const makerType = "mem-test-p0-reg4"
+	memClient := &memRemoteStorageClient{objects: make(map[string][]byte)}
+	remote_storage.RemoteStorageClientMakers[makerType] = &memRemoteStorageMaker{client: memClient}
+	t.Cleanup(func() {
+		delete(remote_storage.RemoteStorageClientMakers, makerType)
+	})
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubRemoteGatewayFiler{})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	addr := string(pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port))
+	empty := ""
+	falseVal := false
+	opt := &RemoteGatewayOptions{
+		filerAddress:             &addr,
+		grpcDialOption:           grpc.WithTransportCredentials(insecure.NewCredentials()),
+		createBucketAt:           &empty,
+		createBucketRandomSuffix: &falseVal,
+		include:                  &empty,
+		exclude:                  &empty,
+		bucketsDir:               "/buckets",
+		mappings: &remote_pb.RemoteStorageMapping{
+			Mappings: map[string]*remote_pb.RemoteStorageLocation{
+				"/buckets/bkt1": {Name: "rs1", Bucket: "shared-bkt", Path: "/prefix"},
+				"/buckets/bkt2": {Name: "rs1", Bucket: "shared-bkt", Path: "/prefix"},
+			},
+		},
+		remoteConfs: map[string]*remote_pb.RemoteConf{
+			"rs1": {Name: "rs1", Type: makerType},
+		},
+	}
+
+	fn, err := opt.makeBucketedEventProcessor(&source.FilerSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const sharedKey = "rs1/shared-bkt/prefix/doc.txt"
+
+	// Case 1: Rename with identical oldDest == newDest where shouldSendToRemote == true.
+	if err := fn(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/buckets/bkt1",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "doc.txt", Content: []byte("important-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 100}},
+			NewEntry:      &filer_pb.Entry{Name: "doc.txt", Content: []byte("important-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 100}},
+			NewParentPath: "/buckets/bkt2",
+		},
+	}); err != nil {
+		t.Fatalf("same-dest rename (write path): %v", err)
+	}
+	if got, ok := memClient.objects[sharedKey]; !ok || string(got) != "important-data" {
+		t.Fatalf("P0-REG-4 regression: same-dest rename deleted just-written object! exists=%v data=%q ops=%v", ok, got, memClient.ops)
+	}
+
+	// Case 2: Rename with identical oldDest == newDest where shouldSendToRemote == false (already synced).
+	if err := fn(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/buckets/bkt2",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "doc.txt", Content: []byte("important-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 100}},
+			NewEntry: &filer_pb.Entry{
+				Name:        "doc.txt",
+				Content:     []byte("important-data"),
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 100},
+				RemoteEntry: &filer_pb.RemoteEntry{StorageName: "rs1", RemoteMtime: 100},
+			},
+			NewParentPath: "/buckets/bkt1",
+		},
+	}); err != nil {
+		t.Fatalf("same-dest rename (already-synced path): %v", err)
+	}
+	if got, ok := memClient.objects[sharedKey]; !ok || string(got) != "important-data" {
+		t.Fatalf("P0-REG-4 regression: same-dest rename (already synced) deleted remote object! exists=%v data=%q ops=%v", ok, got, memClient.ops)
+	}
+
+	// Case 3: Rename to a genuinely different remote key must write new and delete old.
+	if err := fn(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/buckets/bkt1",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "doc.txt", Content: []byte("important-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 200}},
+			NewEntry:      &filer_pb.Entry{Name: "moved.txt", Content: []byte("important-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 200}},
+			NewParentPath: "/buckets/bkt2",
+		},
+	}); err != nil {
+		t.Fatalf("different-dest rename: %v", err)
+	}
+	if _, existsOld := memClient.objects[sharedKey]; existsOld {
+		t.Fatalf("different-dest rename should have deleted old key %s; ops=%v", sharedKey, memClient.ops)
+	}
+	const movedKey = "rs1/shared-bkt/prefix/moved.txt"
+	if got, ok := memClient.objects[movedKey]; !ok || string(got) != "important-data" {
+		t.Fatalf("different-dest rename did not write %s: exists=%v data=%q", movedKey, ok, got)
 	}
 }

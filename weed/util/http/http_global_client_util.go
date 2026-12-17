@@ -417,6 +417,13 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 			return false, nil
 		}
 		if err != nil {
+			// On a gzip stream, bytes already emitted to fn have not passed
+			// trailer verification (or failed checksum verification), so mark
+			// non-retryable so a stream-resume caller never skips past corrupt
+			// bytes on another replica.
+			if contentEncoding == "gzip" && emitted {
+				return false, err
+			}
 			return true, err
 		}
 	}

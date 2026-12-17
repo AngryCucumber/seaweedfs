@@ -134,13 +134,19 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 
 	stateChanged := best.clusterID != m.clusterID || rawOf(best.certs.Newest) != rawOf(m.certs.Newest) ||
 		rawOf(best.certs.Prev) != rawOf(m.certs.Prev) || !bytes.Equal(best.key, m.key)
+	clearKept := best.certs.Newest != nil && m.kept.newest != ""
 	nextRev := m.rev
 	if stateChanged {
 		nextRev++
 	}
 	nextClock := m.clock
+	if clearKept {
+		nextClock.RepairSeq = 0
+	}
 	if best.clock.RepairSeq > nextClock.RepairSeq {
-		nextClock = nextClock.Merge(best.clock, now)
+		nextClock = nextClock.MergeWithCert(best.clock, best.certs.Newest, now)
+	} else if clearKept && best.certs.Newest != nil {
+		nextClock = nextClock.RepairOnImport(best.certs.Newest, now)
 	}
 	seen := maxVersion(m.ledgerVer, bestLedger.LedgerVersion)
 	nextEpoch := m.ledgerEpoch
@@ -149,7 +155,11 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 	}
 	nextLedgerVer := nextLedgerVersion(seen, nextEpoch)
 	led := LedgerSnapshot{LedgerVersion: nextLedgerVer, Entries: recovered.Entries()}
-	sf := m.buildStateFileLocked(best.clusterID, rawOf(best.certs.Newest), rawOf(best.certs.Prev), best.key, nextClock, led)
+	newestToWrite, prevToWrite := rawOf(best.certs.Newest), rawOf(best.certs.Prev)
+	if newestToWrite == "" && m.kept.newest != "" {
+		newestToWrite, prevToWrite = m.kept.newest, m.kept.prev
+	}
+	sf := m.buildStateFileLocked(best.clusterID, newestToWrite, prevToWrite, best.key, nextClock, led)
 	m.lastClockSave = m.timeNow()
 	m.mu.Unlock()
 
@@ -166,6 +176,9 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 	m.mu.Lock()
 	if stateChanged {
 		m.clusterID, m.certs, m.key = best.clusterID, best.certs, best.key
+		if clearKept {
+			m.kept = keptCerts{}
+		}
 		m.rev = nextRev
 		m.version.Add(1)
 	}
@@ -396,6 +409,7 @@ func (m *Manager) adoptAhead(states []State) {
 			continue
 		}
 		m.mu.Lock()
+		clearedKept := false
 		if replace, err := m.certs.Compare(certs); err == nil && replace && (m.certs.Newest == nil || m.clusterID == s.ClusterID) {
 			if certs.Newest.SameBytes(m.certs.Newest) {
 				glog.Warningf("license: a peer holds previous certificate sequence %d under sequence %d; adopted it", certs.Prev.Claims.Sequence, certs.Newest.Claims.Sequence)
@@ -405,14 +419,22 @@ func (m *Manager) adoptAhead(states []State) {
 					m.key = append([]byte(nil), s.InternalReadKey...)
 				}
 			}
+			if m.kept.newest != "" {
+				m.kept = keptCerts{}
+				m.clock.RepairSeq = 0
+				clearedKept = true
+			}
 			m.clusterID, m.certs = s.ClusterID, certs
 			m.bumpLocked()
 			changed = true
 		}
 		if m.clusterID == s.ClusterID && s.Clock.RepairSeq > m.clock.RepairSeq {
-			m.clock = m.clock.Merge(s.Clock, now)
+			m.clock = m.clock.MergeWithCert(s.Clock, m.certs.Newest, now)
 			m.syncDenyReasonLocked(now)
 			changed = true
+		} else if clearedKept && m.certs.Newest != nil {
+			m.clock = m.clock.RepairOnImport(m.certs.Newest, now)
+			m.syncDenyReasonLocked(now)
 		}
 		m.mu.Unlock()
 	}
@@ -519,9 +541,10 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	if in.Newest == rawOf(m.certs.Newest) && in.Prev == rawOf(m.certs.Prev) &&
 		(in.ClusterID == "" || in.ClusterID == m.clusterID) &&
 		(len(in.InternalReadKey) != InternalKeySize || bytes.Equal(m.key, in.InternalReadKey)) {
-		clock := m.clock.Merge(in.Clock, now)
+		clock := m.clock.MergeWithCert(in.Clock, m.certs.Newest, now)
 		if clock.RepairSeq == m.clock.RepairSeq && m.isDurableLocked() {
 			m.clock = clock
+			m.syncDenyReasonLocked(now)
 			st := m.stateLocked()
 			m.mu.Unlock()
 			return st, nil
@@ -561,6 +584,7 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 		nextClusterID = in.ClusterID
 		changed = true
 	}
+	clearKept := false
 	replace, err := m.certs.Compare(incoming)
 	switch {
 	case err != nil && codeOf(err) == CodeSequenceNotIncreased:
@@ -573,19 +597,33 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 		return State{}, err
 	case replace:
 		nextCerts = incoming
+		if nextCerts.Newest != nil && m.kept.newest != "" {
+			clearKept = true
+		}
 		changed = true
 	}
 	if rawOf(nextCerts.Newest) == in.Newest && len(in.InternalReadKey) == InternalKeySize && !bytes.Equal(nextKey, in.InternalReadKey) {
 		nextKey = append([]byte(nil), in.InternalReadKey...)
 		changed = true
 	}
-	nextClock := m.clock.Merge(in.Clock, now)
-	repaired := nextClock.RepairSeq != m.clock.RepairSeq
+	baseClock := m.clock
+	if clearKept {
+		baseClock.RepairSeq = 0
+	}
+	nextClock := baseClock.MergeWithCert(in.Clock, nextCerts.Newest, now)
+	if clearKept && nextClock.RepairSeq == 0 && nextCerts.Newest != nil {
+		nextClock = nextClock.RepairOnImport(nextCerts.Newest, now)
+	}
+	repaired := nextClock.RepairSeq != m.clock.RepairSeq || clearKept
 	needWrite := changed || repaired || !m.isDurableLocked()
 	led := m.snapshotLedgerLocked()
 	var sf *stateFile
 	if needWrite {
-		sf = m.buildStateFileLocked(nextClusterID, rawOf(nextCerts.Newest), rawOf(nextCerts.Prev), nextKey, nextClock, led)
+		newestToWrite, prevToWrite := rawOf(nextCerts.Newest), rawOf(nextCerts.Prev)
+		if newestToWrite == "" && m.kept.newest != "" {
+			newestToWrite, prevToWrite = m.kept.newest, m.kept.prev
+		}
+		sf = m.buildStateFileLocked(nextClusterID, newestToWrite, prevToWrite, nextKey, nextClock, led)
 		m.lastClockSave = m.timeNow()
 	}
 	m.mu.Unlock()
@@ -598,6 +636,9 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 
 	m.mu.Lock()
 	m.clusterID, m.certs, m.key, m.clock = nextClusterID, nextCerts, nextKey, nextClock
+	if clearKept {
+		m.kept = keptCerts{}
+	}
 	if changed {
 		m.bumpLocked()
 	}

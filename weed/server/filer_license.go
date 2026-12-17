@@ -70,6 +70,32 @@ func isCleanPathExempt(dir, name string) bool {
 	return false
 }
 
+func isPathInExemptTree(full string) bool {
+	return full == "/etc" || strings.HasPrefix(full, filer.DirectoryEtcRoot) ||
+		full == filer.TopicsDir || strings.HasPrefix(full, filer.TopicsDir+"/")
+}
+
+// licenseCanRename blocks moving a non-exempt path into an exempt directory
+// tree (/etc or /topics) while reads are denied, preventing clients from
+// laundering hidden inline content into an exempt path to read it unhidden.
+// Renames wholly within /etc or /topics (e.g. atomic config updates) stay allowed.
+func (fs *FilerServer) licenseCanRename(oldParent util.FullPath, oldName string, newParent util.FullPath, newName string) error {
+	if fs.licenseAllowRead() {
+		return nil
+	}
+	src := path.Clean(string(oldParent.Child(oldName)))
+	dst := path.Clean(string(newParent.Child(newName)))
+	dstDir, dstBase := path.Dir(dst), path.Base(dst)
+	if !licenseContentExempt(dstDir, dstBase) && !isPathInExemptTree(dst) {
+		return nil
+	}
+	srcDir, srcBase := path.Dir(src), path.Base(src)
+	if licenseContentExempt(srcDir, srcBase) || (src == "/etc" || strings.HasPrefix(src, filer.DirectoryEtcRoot)) {
+		return nil
+	}
+	return status.Error(codes.PermissionDenied, "license: cannot move protected entry into exempt directory while reads are denied")
+}
+
 // licenseContentFilter hides inline file content in the entries one gRPC
 // call sends while the license denies reads (contract 5.3, G1). Filers
 // calling each other present the internal read token and see everything.

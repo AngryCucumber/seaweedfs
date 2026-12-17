@@ -33,6 +33,7 @@ type bootstrapPeer struct {
 	hidden   bool
 	entries  []*filer_pb.TraverseBfsMetadataResponse
 	logDays  []string
+	logFiles map[string][]string
 	events   []*filer_pb.SubscribeMetadataResponse
 	sinceNs  []int64
 	bfsCalls atomic.Int32
@@ -58,20 +59,34 @@ func (p *bootstrapPeer) TraverseBfsMetadata(_ *filer_pb.TraverseBfsMetadataReque
 }
 
 func (p *bootstrapPeer) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
-	if req.Directory != filer.SystemLogDir {
-		return status.Errorf(codes.NotFound, "%s: %v", req.Directory, filer_pb.ErrNotFound)
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for i, day := range p.logDays {
-		if req.Limit > 0 && uint32(i) >= req.Limit {
-			break
+	if req.Directory == filer.SystemLogDir {
+		for i, day := range p.logDays {
+			if req.Limit > 0 && uint32(i) >= req.Limit {
+				break
+			}
+			if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: day, IsDirectory: true}}); err != nil {
+				return err
+			}
 		}
-		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: day, IsDirectory: true}}); err != nil {
-			return err
+		return nil
+	}
+	if strings.HasPrefix(req.Directory, filer.SystemLogDir+"/") {
+		day := strings.TrimPrefix(req.Directory, filer.SystemLogDir+"/")
+		if files, ok := p.logFiles[day]; ok {
+			for i, name := range files {
+				if req.Limit > 0 && uint32(i) >= req.Limit {
+					break
+				}
+				if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: &filer_pb.Entry{Name: name}}); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
-	return nil
+	return status.Errorf(codes.NotFound, "%s: %v", req.Directory, filer_pb.ErrNotFound)
 }
 
 // GetFilerConfiguration gives the peer's store signature, which the

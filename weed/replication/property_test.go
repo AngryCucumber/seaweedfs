@@ -1,9 +1,12 @@
 package replication_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/license"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/replication/repl_util"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
@@ -177,4 +181,115 @@ func TestProperty_ReplicationAndParallelChunkCopyLicenseDenial(t *testing.T) {
 		gSrv.Stop()
 		volSrv.Close()
 	}
+}
+
+type multiReplicaLookupFiler struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	hosts []string
+}
+
+func (s *multiReplicaLookupFiler) LookupVolume(context.Context, *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	locs := make([]*filer_pb.Location, 0, len(s.hosts))
+	for _, h := range s.hosts {
+		locs = append(locs, &filer_pb.Location{Url: h, PublicUrl: h})
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{
+		"3": {Locations: locs},
+	}}, nil
+}
+
+type commitTrackingWriter struct {
+	ctx       context.Context
+	buf       bytes.Buffer
+	committed bool
+	aborted   bool
+}
+
+func (w *commitTrackingWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
+func (w *commitTrackingWriter) Close() error {
+	if w.ctx.Err() != nil {
+		w.aborted = true
+	} else {
+		w.committed = true
+	}
+	return nil
+}
+
+// TestRegression_P0_StreamEntryToWriterAbortsOnCorruptTruncatedGzip covers P0-REG-3:
+// When a truncated gzip chunk fails CRC32 trailer verification after emitting bytes:
+//   - 1-replica [corrupt]: StreamEntryToWriter must return an error and abort the writer
+//     (never silently commit corrupt bytes with err==nil).
+//   - 2-replica [corrupt, good]: StreamEntryToWriter must abort immediately after replica 1
+//     emits corrupt bytes and fails, never switching to replica 2 to emit 2x bytes and commit.
+func TestRegression_P0_StreamEntryToWriterAbortsOnCorruptTruncatedGzip(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	gzipBytes := func(p []byte) []byte {
+		var b bytes.Buffer
+		gw := gzip.NewWriter(&b)
+		_, _ = gw.Write(p)
+		_ = gw.Close()
+		return b.Bytes()
+	}
+
+	// Needle has 200 uncompressed bytes, chunk was truncated in place to Size=100.
+	badNeedle := gzipBytes(bytes.Repeat([]byte("B"), 200))
+	badNeedle[len(badNeedle)-6] ^= 0xff // corrupt gzip CRC32 trailer
+	goodNeedle := gzipBytes(bytes.Repeat([]byte("G"), 200))
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(badNeedle)
+	}))
+	defer badSrv.Close()
+
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(goodNeedle)
+	}))
+	defer goodSrv.Close()
+
+	badHost := strings.TrimPrefix(badSrv.URL, "http://")
+	goodHost := strings.TrimPrefix(goodSrv.URL, "http://")
+
+	runCase := func(name string, hosts []string) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gSrv := grpc.NewServer()
+		filer_pb.RegisterSeaweedFilerServer(gSrv, &multiReplicaLookupFiler{hosts: hosts})
+		go gSrv.Serve(lis)
+		defer gSrv.Stop()
+
+		src := &source.FilerSource{}
+		if err := src.DoInitialize("", lis.Addr().String(), "/", false); err != nil {
+			t.Fatal(err)
+		}
+		entry := &filer_pb.Entry{
+			Name:       "trunc.bin",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 100},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "3,01020304", Offset: 0, Size: 100, IsCompressed: true}},
+		}
+
+		var w *commitTrackingWriter
+		err = repl_util.StreamEntryToWriter(entry, src, func(ctx context.Context) (io.WriteCloser, error) {
+			w = &commitTrackingWriter{ctx: ctx}
+			return w, nil
+		})
+		if err == nil {
+			t.Fatalf("P0-REG-3 regression (%s): StreamEntryToWriter returned err==nil (committed=%v len=%d)",
+				name, w != nil && w.committed, w.buf.Len())
+		}
+		if w != nil && w.committed {
+			t.Fatalf("P0-REG-3 regression (%s): writer was committed instead of aborted (len=%d)", name, w.buf.Len())
+		}
+		if w != nil && w.buf.Len() > 100 {
+			t.Fatalf("P0-REG-3 regression (%s): duplicate bytes written across replicas: got %d bytes (want <= 100)", name, w.buf.Len())
+		}
+	}
+
+	runCase("1-replica-corrupt", []string{badHost})
+	runCase("2-replica-corrupt-then-good", []string{badHost, goodHost})
 }

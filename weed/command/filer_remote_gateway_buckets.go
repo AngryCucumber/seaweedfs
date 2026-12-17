@@ -311,7 +311,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 			// the following is entry rename: write newDest before removing
 			// oldDest so an ErrLicenseDenied during read never deletes the
 			// existing remote object.
+			var newDest *remote_pb.RemoteStorageLocation
 			if newOk {
+				newDest = toRemoteStorageLocation(newBucket, util.NewFullPath(message.NewParentPath, message.NewEntry.Name), newRemoteStorageMountLocation)
 				if !shouldSendToRemote(message.NewEntry) {
 					glog.V(2).Infof("skipping updating: %+v", resp)
 				} else {
@@ -319,7 +321,6 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					if err != nil {
 						return err
 					}
-					newDest := toRemoteStorageLocation(newBucket, util.NewFullPath(message.NewParentPath, message.NewEntry.Name), newRemoteStorageMountLocation)
 					if message.NewEntry.IsDirectory {
 						if err := client.WriteDirectory(newDest, message.NewEntry); err != nil {
 							return err
@@ -341,6 +342,9 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return err
 				}
 				oldDest := toRemoteStorageLocation(oldBucket, util.NewFullPath(resp.Directory, message.OldEntry.Name), oldRemoteStorageMountLocation)
+				if newDest != nil && oldDest.Name == newDest.Name && oldDest.Bucket == newDest.Bucket && oldDest.Path == newDest.Path {
+					return nil
+				}
 				if message.OldEntry.IsDirectory {
 					return client.RemoveDirectory(oldDest)
 				}

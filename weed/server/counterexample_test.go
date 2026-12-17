@@ -3,12 +3,15 @@ package weed_server
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb"
 	"github.com/seaweedfs/seaweedfs/weed/license"
 	"github.com/seaweedfs/seaweedfs/weed/license/licensetest"
+	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
@@ -16,8 +19,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // TestCounterexample_Server_P1_7_PeerGuardDNSDoSPoisoning
@@ -237,5 +242,111 @@ func TestCounterexample_Server_P1_1_VolumeSSRFStealsInternalKey(t *testing.T) {
 	if spy.capturedToken == licensetest.Token() {
 		t.Fatalf("COUNTEREXAMPLE [DataPath P1-1]: VolumeEcShardsCopy SSRF leaked internal_read_key (%s) to arbitrary caller-supplied gRPC listener!",
 			spy.capturedToken)
+	}
+}
+
+type captureRenameStream struct {
+	grpc.ServerStream
+	ctx  context.Context
+	msgs []*filer_pb.StreamRenameEntryResponse
+}
+
+func (s *captureRenameStream) Context() context.Context { return s.ctx }
+func (s *captureRenameStream) Send(m *filer_pb.StreamRenameEntryResponse) error {
+	s.msgs = append(s.msgs, m)
+	return nil
+}
+
+// TestRegression_P0_RenameToExemptBlockedUnderDeniedLicense covers P0-REG-2 and P0-REM-4:
+// Under a DENIED license:
+//   - StreamRenameEntry("/", "", "/etc", "stolen") is blocked (no root self-move or bucket leak).
+//   - StreamRenameEntry & AtomicRenameEntry moving /data/secret.txt (or /data dir) into
+//     /etc or /topics is blocked with PermissionDenied.
+//   - HTTP POST /etc/exfil.txt?mv.from=/data/secret.txt is blocked and does not move or expose data.
+//   - Renames wholly within /etc (e.g. /etc/iam/identity.json.tmp -> /etc/iam/identity.json) stay allowed.
+// Under a VALID license:
+//   - Normal rename /data/secret.txt -> /etc/moved.txt stays allowed.
+func TestRegression_P0_RenameToExemptBlockedUnderDeniedLicense(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. DENIED license checks.
+	fs := newTestFilerServerForCounterexample(t, false)
+	fs.filer.DirBucketsPath = "/buckets"
+	for _, e := range []*filer.Entry{
+		{FullPath: util.FullPath("/buckets/prod/s3secret.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 23}, Content: []byte("s3-bucket-inline-secret")},
+		{FullPath: util.FullPath("/data/secret.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 13}, Content: []byte("inline-secret")},
+		{FullPath: util.FullPath("/etc/iam/identity.json.tmp"), Attr: filer.Attr{Mode: 0644, FileSize: 2}, Content: []byte("{}")},
+	} {
+		if err := fs.filer.CreateEntry(ctx, e, false, false, nil, false, 0); err != nil {
+			t.Fatalf("seed %s: %v", e.FullPath, err)
+		}
+	}
+
+	// 1a. P0-REG-2: root "/" rename into "/etc/stolen" must fail and emit zero events.
+	rootStream := &captureRenameStream{ctx: ctx}
+	if err := fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/", OldName: "", NewDirectory: "/etc", NewName: "stolen",
+	}, rootStream); err == nil {
+		t.Fatal("P0-REG-2 regression: StreamRenameEntry(\"/\", \"\", \"/etc\", \"stolen\") succeeded")
+	}
+	if len(rootStream.msgs) != 0 {
+		t.Fatalf("P0-REG-2 regression: root rename emitted %d stream messages", len(rootStream.msgs))
+	}
+
+	// 1b. P0-REM-4: gRPC StreamRenameEntry & AtomicRenameEntry /data/secret.txt -> /etc/exfil.txt.
+	fileStream := &captureRenameStream{ctx: ctx}
+	err := fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/data", OldName: "secret.txt", NewDirectory: "/etc", NewName: "exfil.txt",
+	}, fileStream)
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("P0-REM-4 regression: StreamRenameEntry(/data/secret.txt -> /etc/exfil.txt) err=%v, want PermissionDenied", err)
+	}
+	if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/data", OldName: "secret.txt", NewDirectory: "/etc", NewName: "exfil.txt",
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("P0-REM-4 regression: AtomicRenameEntry(/data/secret.txt -> /etc/exfil.txt) err=%v, want PermissionDenied", err)
+	}
+
+	// 1c. Directory move /data -> /etc/stolen and /data -> /topics/t1 must also be blocked.
+	if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "data", NewDirectory: "/etc", NewName: "stolen",
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("AtomicRenameEntry(/data -> /etc/stolen) err=%v, want PermissionDenied", err)
+	}
+	if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "data", NewDirectory: "/topics", NewName: "t1",
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("AtomicRenameEntry(/data -> /topics/t1) err=%v, want PermissionDenied", err)
+	}
+
+	// 1d. HTTP POST /etc/exfil.txt?mv.from=/data/secret.txt must be rejected.
+	req := httptest.NewRequest(http.MethodPost, "/etc/exfil.txt?mv.from=/data/secret.txt", nil)
+	rec := httptest.NewRecorder()
+	fs.move(ctx, rec, req, &operation.StorageOption{})
+	if rec.Code < 400 {
+		t.Fatalf("P0-REM-4 regression: HTTP mv.from to /etc succeeded with status %d", rec.Code)
+	}
+	if _, err := fs.filer.FindEntry(ctx, util.FullPath("/etc/exfil.txt")); err == nil {
+		t.Fatal("P0-REM-4 regression: /etc/exfil.txt was created despite blocked rename")
+	}
+
+	// 1e. Config atomic rename wholly inside /etc stays allowed under DENIED license.
+	if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/etc/iam", OldName: "identity.json.tmp", NewDirectory: "/etc/iam", NewName: "identity.json",
+	}); err != nil {
+		t.Fatalf("atomic config rename inside /etc must remain allowed under DENIED license: %v", err)
+	}
+
+	// 2. VALID license allows normal non-bucket rename into /etc.
+	fsValid := newTestFilerServerForCounterexample(t, true)
+	if err := fsValid.filer.CreateEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath("/data/secret.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 13}, Content: []byte("inline-secret"),
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsValid.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/data", OldName: "secret.txt", NewDirectory: "/etc", NewName: "moved.txt",
+	}); err != nil {
+		t.Fatalf("rename under VALID license unexpectedly failed: %v", err)
 	}
 }

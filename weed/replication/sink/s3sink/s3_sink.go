@@ -2,8 +2,10 @@ package S3Sink
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/s3"
@@ -19,6 +21,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 type S3Sink struct {
@@ -207,8 +210,40 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	}
 	_, err = uploader.Upload(&uploadInput)
 
-	return err
+	return preserveAwsLicenseDenied(err)
 
+}
+
+func preserveAwsLicenseDenied(err error) error {
+	if err == nil || errors.Is(err, util_http.ErrLicenseDenied) {
+		return err
+	}
+	if awsErrContains(err, util_http.ErrLicenseDenied) {
+		return fmt.Errorf("%v: %w", err, util_http.ErrLicenseDenied)
+	}
+	return err
+}
+
+func awsErrContains(err, target error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, target) {
+		return true
+	}
+	var be awserr.BatchedErrors
+	if errors.As(err, &be) {
+		for _, sub := range be.OrigErrs() {
+			if awsErrContains(sub, target) {
+				return true
+			}
+		}
+	}
+	var ae awserr.Error
+	if errors.As(err, &ae) && ae.OrigErr() != nil {
+		return awsErrContains(ae.OrigErr(), target)
+	}
+	return false
 }
 
 func (s3sink *S3Sink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParentPath string, newEntry *filer_pb.Entry, deleteIncludeChunks bool, signatures []int32) (foundExistingEntry bool, err error) {

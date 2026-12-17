@@ -2,6 +2,8 @@ package license
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -479,5 +481,170 @@ func TestCounterexample_P3_1_WriteDeniedFalseFeatureMissing(t *testing.T) {
 	gotReason := rec.Header().Get(ReasonHeader)
 	if gotReason == string(ReasonFeatureMissing) && rec.Code == http.StatusForbidden {
 		t.Fatalf("COUNTEREXAMPLE [P3-1]: WriteDenied emitted bogus %s for a cert with DATA_READ across notBefore boundary", gotReason)
+	}
+}
+
+// TestRegression_P0_ClockMergeWithNormalNTPSkewDoesNotBurnRepairSeq covers P0-REG-1:
+// 1. A follower lagging 2s behind the leader's ticking clock must still repair
+//    CLOCK_SUSPECT cleanly when receiving a repair certificate with issued_at <= followerNow.
+// 2. A genuinely rolled-back follower refusing a future-issued repair certificate
+//    must NOT burn its RepairSeq, so fixing the clock and retrying the same sync
+//    repairs CLOCK_SUSPECT without requiring a brand-new certificate sequence.
+func TestRegression_P0_ClockMergeWithNormalNTPSkewDoesNotBurnRepairSeq(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2")
+	var m2Lag atomic.Int64
+	c.start("m1", nil)
+	c.start("m2", func(opt *ManagerOption) {
+		opt.Now = func() time.Time { return time.Unix(c.now.Load()-m2Lag.Load(), 0) }
+	})
+	c.elect("m1")
+
+	baseNow := c.now.Load()
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate clock jump forward by 1 day on both nodes, then back to baseNow -> CLOCK_SUSPECT.
+	c.now.Store(baseNow + 86400)
+	c.m("m1").refreshClock(c.now.Load())
+	c.m("m2").refreshClock(c.now.Load())
+	c.now.Store(baseNow + 20)
+	// Normal 2s NTP lag on follower m2 relative to leader m1.
+	m2Lag.Store(2)
+	c.m("m1").refreshClock(c.now.Load())
+	c.m("m2").refreshClock(c.now.Load() - m2Lag.Load())
+
+	if c.m("m1").Status().Status != ReasonClockSuspect || c.m("m2").Status().Status != ReasonClockSuspect {
+		t.Fatalf("precondition: expected both masters CLOCK_SUSPECT, got m1=%s m2=%s",
+			c.m("m1").Status().Status, c.m("m2").Status().Status)
+	}
+
+	// Leader imports repair cert seq 2 issued 60s in the past (issued_at <= both m1 and m2).
+	// Leader's clock watermark advances to leaderNow = baseNow + 20 (2s ahead of m2).
+	repairCert := certRaw(t, 2, func(cl map[string]interface{}) {
+		cl["issued_at"] = baseNow - 40
+		cl["not_before"] = baseNow - 40
+		cl["expires_at"] = t2027
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 10, "max_filers": 2}
+	})
+	if _, err := c.m("m1").Import(repairCert); err != nil {
+		t.Fatalf("import repair cert seq 2: %v", err)
+	}
+	// Leader ticks its watermark forward, then re-syncs m2.
+	c.m("m1").refreshClock(c.now.Load())
+	st1 := c.m("m1").State()
+	if _, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: c.term}, st1); err != nil {
+		t.Fatalf("m2 ApplySync: %v", err)
+	}
+
+	if got := c.m("m2").Status().Status; got == ReasonClockSuspect {
+		t.Fatalf("P0-REG-1 regression: follower m2 stuck in CLOCK_SUSPECT despite valid repair cert (issued_at <= followerNow) under 2s NTP skew; clock=%+v",
+			c.m("m2").State().Clock)
+	}
+
+	// Part 2: Rolled-back follower (clock in 2020) refuses future-issued seq 3
+	// WITHOUT burning RepairSeq, then repairs once its clock is corrected.
+	const year2020 = int64(1577836800)
+	cert3 := mustCert(t, func(cl map[string]interface{}) {
+		cl["sequence"] = 3
+		cl["issued_at"] = baseNow
+		cl["not_before"] = baseNow
+		cl["expires_at"] = t2027
+	})
+	rolledBack := ClockState{Watermark: baseNow + 86400, RepairSeq: 2}
+	leaderClock := ClockState{Watermark: baseNow + 30, RepairSeq: 3}
+
+	refused := rolledBack.MergeWithCert(leaderClock, cert3, year2020)
+	if !refused.Suspect(year2020) {
+		t.Fatalf("future-issued cert must not clear CLOCK_SUSPECT on rolled-back clock: %+v", refused)
+	}
+	if refused.RepairSeq != 2 {
+		t.Fatalf("P0-REG-1 regression: refusing future-issued repair burned RepairSeq %d -> %d", rolledBack.RepairSeq, refused.RepairSeq)
+	}
+
+	// Once follower's clock is fixed to baseNow + 28 (still 2s behind leader's watermark!),
+	// retrying the SAME sync must now succeed.
+	repaired := refused.MergeWithCert(leaderClock, cert3, baseNow+28)
+	if repaired.Suspect(baseNow+28) || repaired.RepairSeq != 3 {
+		t.Fatalf("P0-REG-1 regression: follower failed to repair after fixing clock: %+v", repaired)
+	}
+}
+
+// TestRegression_P0_ApplySyncClearsKeptAndRepairSeqOnTrustRootMigration covers P0-REM-3:
+// When a cluster migrates trust roots and restarts with a new TrustStore (making old seq-5
+// certs unreadable and stored in m.kept while clock holds high watermark + RepairSeq=5),
+// followers receiving a trusted seq-1 cert via ApplySync must clear m.kept and RepairSeq,
+// clear CLOCK_SUSPECT, and never re-infect the cluster on failover.
+func TestRegression_P0_ApplySyncClearsKeptAndRepairSeqOnTrustRootMigration(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2", "m3")
+	c.startAll()
+	c.elect("m1")
+
+	baseNow := c.now.Load()
+	// Install seq 5 under the old trust root, then simulate a future watermark + RepairSeq=5.
+	if _, err := c.m("m1").Import(certRaw(t, 5, func(cl map[string]interface{}) {
+		cl["issued_at"] = baseNow - 60
+		cl["not_before"] = baseNow - 60
+		cl["expires_at"] = t2027
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 10, "max_filers": 2}
+	})); err != nil {
+		t.Fatal(err)
+	}
+	// Push watermark 1 day ahead on all masters, then roll back clock to baseNow (CLOCK_SUSPECT).
+	c.now.Store(baseNow + 86400)
+	for _, id := range []string{"m1", "m2", "m3"} {
+		c.m(id).refreshClock(c.now.Load())
+		c.m(id).persistOrLog()
+	}
+	c.now.Store(baseNow)
+
+	// Migrate all 3 masters to a brand-new Ed25519 trust root; old seq-5 certs move into m.kept.
+	newKey := ed25519.NewKeyFromSeed([]byte("massdb-oss-rotated-trust-root-26"))
+	newKid := "rotated-2026"
+	newTrust, err := NewTrustStore(nil, trustManifestFor(newKid, newKey.Public().(ed25519.PublicKey)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.trust = newTrust
+	c.startAll()
+	c.elect("m1")
+
+	// Sign seq 1 under the new trust root.
+	claims := baseClaims()
+	claims["sequence"] = 1
+	claims["issued_at"] = baseNow - 10
+	claims["not_before"] = baseNow - 10
+	claims["expires_at"] = t2027
+	claims["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 10, "max_filers": 2}
+	hdr, _ := json.Marshal(map[string]string{"alg": "Ed25519", "typ": certificateType, "kid": newKid})
+	pay, _ := json.Marshal(claims)
+	input := b64(hdr) + "." + b64(pay)
+	newSeq1Raw := []byte(input + "." + b64(ed25519.Sign(newKey, []byte(input))))
+
+	if _, err := c.m("m1").Import(newSeq1Raw); err != nil {
+		t.Fatalf("import new trust-root seq 1 on m1: %v", err)
+	}
+
+	// Verify all followers cleared CLOCK_SUSPECT, cleared kept, and adopted seq 1.
+	for _, id := range []string{"m1", "m2", "m3"} {
+		st := c.m(id).Status()
+		if st.Status != ReasonValid {
+			t.Fatalf("P0-REM-3 regression: %s status=%s after trust-root migration sync (want VALID); clock=%+v",
+				id, st.Status, c.m(id).State().Clock)
+		}
+		if st.Newest == nil || st.Newest.Sequence != 1 {
+			t.Fatalf("%s newest=%v, want seq 1", id, st.Newest)
+		}
+		if c.m(id).kept.newest != "" {
+			t.Fatalf("P0-REM-3 regression: %s still retains stale kept cert after syncing trusted seq 1", id)
+		}
+	}
+
+	// Failover to follower m2 and verify m2 does NOT re-infect the cluster with CLOCK_SUSPECT.
+	c.elect("m2")
+	for _, id := range []string{"m1", "m2", "m3"} {
+		if st := c.m(id).Status().Status; st != ReasonValid {
+			t.Fatalf("P0-REM-3 regression: failover to m2 left %s in status=%s (want VALID)", id, st)
+		}
 	}
 }

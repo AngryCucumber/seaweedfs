@@ -1,11 +1,13 @@
 package s3
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
 
 	"github.com/aws/aws-sdk-go/aws"
+	"github.com/aws/aws-sdk-go/aws/awserr"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/request"
 	"github.com/aws/aws-sdk-go/aws/session"
@@ -18,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/remote_pb"
 	"github.com/seaweedfs/seaweedfs/weed/remote_storage"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 )
 
 func init() {
@@ -184,12 +187,47 @@ func (s *s3RemoteStorageClient) WriteFile(loc *remote_pb.RemoteStorageLocation, 
 
 	//in case it fails to upload
 	if err != nil {
-		return nil, fmt.Errorf("upload to %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, err)
+		return nil, fmt.Errorf("upload to %s/%s%s: %w", loc.Name, loc.Bucket, loc.Path, preserveAwsLicenseDenied(err))
 	}
 
 	// read back the remote entry
 	return s.readFileRemoteEntry(loc)
 
+}
+
+// preserveAwsLicenseDenied bridges aws-sdk-go v1's awserr.Error (which exposes
+// OrigErr() without Go's Unwrap()) so errors.Is(err, util_http.ErrLicenseDenied)
+// remains true for callers.
+func preserveAwsLicenseDenied(err error) error {
+	if err == nil || errors.Is(err, util_http.ErrLicenseDenied) {
+		return err
+	}
+	if awsErrContains(err, util_http.ErrLicenseDenied) {
+		return fmt.Errorf("%v: %w", err, util_http.ErrLicenseDenied)
+	}
+	return err
+}
+
+func awsErrContains(err, target error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, target) {
+		return true
+	}
+	var be awserr.BatchedErrors
+	if errors.As(err, &be) {
+		for _, sub := range be.OrigErrs() {
+			if awsErrContains(sub, target) {
+				return true
+			}
+		}
+	}
+	var ae awserr.Error
+	if errors.As(err, &ae) && ae.OrigErr() != nil {
+		return awsErrContains(ae.OrigErr(), target)
+	}
+	return false
 }
 
 func toTagging(attributes map[string][]byte) *s3.Tagging {

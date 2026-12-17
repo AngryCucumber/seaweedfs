@@ -91,19 +91,31 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 		}
 
 		var writeErr, deniedErr error
-		var shouldRetry bool
+		var shouldRetry, emitted bool
 
 		for _, fileUrl := range fileUrls {
 			shouldRetry, err = util_http.ReadUrlAsStream(fileUrl, chunk.CipherKey, chunk.IsGzipped, chunk.IsFullChunk(), chunk.OffsetInChunk, int(chunk.ViewSize), func(data []byte) {
-				writeErr = writeFunc(data)
+				emitted = true
+				if writeErr == nil {
+					writeErr = writeFunc(data)
+				}
 			})
 			if err != nil {
 				glog.V(1).Infof("read from %s: %v", fileUrl, err)
 				if errors.Is(err, util_http.ErrLicenseDenied) {
 					deniedErr = err
 				}
+				if emitted {
+					// Bytes from this replica were already written downstream;
+					// never switch to another replica (which would duplicate
+					// bytes) or skip a mid-stream corruption/IO error.
+					return err
+				}
 			} else if writeErr != nil {
 				glog.V(1).Infof("copy from %s: %v", fileUrl, writeErr)
+				if emitted {
+					return writeErr
+				}
 			} else {
 				break
 			}
