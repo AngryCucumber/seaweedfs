@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // TestCounterexample_Filer_P1_7_BootstrapUTCMidnightCrashLoop
@@ -139,6 +141,32 @@ func TestRegression_P0_CanRenameBlocksRootAndNormalizesDirBucketsPath(t *testing
 	}
 	if err := f.CanRenameEntry(util.FullPath("/data"), "a.txt", util.FullPath("/"), ""); err == nil {
 		t.Fatal("P2 #10 regression: CanRenameEntry allowed moving onto root directory")
+	}
+
+	// Root-fix P0 #1: relative paths must be rejected in CanRename and CanRenameEntry.
+	for _, tc := range []struct {
+		src, oldName, dst, newName string
+	}{
+		{"data", "a.txt", "/etc", "a.txt"},
+		{"/data", "a.txt", "etc", "exfil.txt"},
+		{"/data", "a.txt", ".", "boom"},
+		{"/data", "a.txt", "", "boom"},
+		{"", "a.txt", "/data", "b.txt"},
+	} {
+		if err := f.CanRenameEntry(util.FullPath(tc.src), tc.oldName, util.FullPath(tc.dst), tc.newName); err == nil {
+			t.Fatalf("P0 #1 regression: CanRenameEntry accepted relative path (%q/%q -> %q/%q)", tc.src, tc.oldName, tc.dst, tc.newName)
+		}
+		if err := f.CanRename(util.FullPath(tc.src), util.FullPath(tc.dst), tc.oldName); err == nil {
+			t.Fatalf("P0 #1 regression: CanRename accepted relative path (%q/%q -> %q)", tc.src, tc.oldName, tc.dst)
+		}
+	}
+
+	// Root-fix P0 #2: moving onto DirBucketsPath (/buckets/.) must be rejected.
+	if err := f.CanRenameEntry(util.FullPath("/data"), "dir", util.FullPath("/buckets"), "."); err == nil {
+		t.Fatal("P0 #2 regression: CanRenameEntry allowed moving /data/dir onto /buckets/.")
+	}
+	if err := f.CanRename(util.FullPath("/data"), util.FullPath("/buckets"), "dir"); err == nil {
+		t.Fatal("P0 #2 regression: CanRename allowed moving /data/dir into /buckets")
 	}
 }
 
@@ -675,6 +703,176 @@ func TestComboRegression_FilerMetaAggregatorBootstrapAndStream(t *testing.T) {
 		err = filer.StreamContent(lookupFn, &failWriteWriter{failErr: enospc}, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: uint64(len(payload)), IsCompressed: true}}, 0, int64(len(payload)))
 		if !errors.Is(err, enospc) {
 			t.Fatalf("P1 #12 regression: StreamContent swallowed writer.Write error: got %v, want %v", err, enospc)
+		}
+	})
+}
+
+// TestRootFix_FilerBootstrapChunkStreamAndManifest covers Round-3 Step 4 root fixes:
+//   - P1 #12: checkBootstrapLogCoverage continues past a concurrently rotated (NotFound) earliest day dir
+//   - P1 #13: ChunkStreamReader rejects short HTTP chunk reads (fails over to healthy replica; errors on 1-replica without panic/hang) and rejects negative Seek
+//   - P2 #31: ChunkStreamReader supports sparse holes (leading + interior) and logical totalSize for SeekEnd
+//   - P2 #30: >64 KiB manifest chunk fails over from corrupt-gzip replica 1 to healthy replica 2
+func TestRootFix_FilerBootstrapChunkStreamAndManifest(t *testing.T) {
+	// --- P1 #12: Day 1 concurrently deleted (NotFound), Day 2 after cut -> must fail ---
+	t.Run("P1_12_BootstrapNotFoundDayContinues", func(t *testing.T) {
+		peer, addr := startBootstrapPeer(t)
+		peer.mu.Lock()
+		peer.logDays = []string{"2026-12-08", "2026-12-09"}
+		peer.listErr = map[string]error{
+			filer.SystemLogDir + "/2026-12-08": status.Error(codes.NotFound, "rotated away"),
+		}
+		peer.logFiles = map[string][]string{
+			"2026-12-09": {"00-00.1234abcd"},
+		}
+		peer.mu.Unlock()
+
+		store := &leveldb.LevelDBStore{}
+		if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Shutdown()
+		f := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), "127.0.0.1:8889", "", "", "", "", 0, nil)
+		f.SetStore(store)
+
+		cut := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+		if err := f.MaybeBootstrapFromOnePeer(context.Background(), "127.0.0.1:8889", []*master_pb.ClusterNodeUpdate{{Address: string(addr)}}, cut); err == nil {
+			t.Fatal("P1 #12 regression: NotFound on day 1 short-circuited coverage check and missed unrecoverable gap to day 2")
+		}
+	})
+
+	// --- P1 #13: Short HTTP chunk read & negative Seek ---
+	t.Run("P1_13_ShortChunkReadAndNegativeSeek", func(t *testing.T) {
+		util_http.InitGlobalHttpClient()
+		shortSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("SHORT")) // 5 bytes instead of 100
+		}))
+		defer shortSrv.Close()
+		fullData := bytes.Repeat([]byte("F"), 100)
+		fullSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(fullData)
+		}))
+		defer fullSrv.Close()
+
+		// 1-replica short: ReadAt past short len MUST return error (no panic) and Read MUST return error (no infinite loop).
+		fcShort := &staticLookupFilerClient{volHost: shortSrv.URL[len("http://"):]}
+		rShort := filer.NewChunkStreamReader(fcShort, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: 100}})
+		buf := make([]byte, 10)
+		if _, err := rShort.ReadAt(buf, 50); err == nil {
+			t.Fatal("P1 #13 regression: ReadAt on short chunk returned nil error")
+		}
+		if _, err := io.ReadAll(rShort); err == nil {
+			t.Fatal("P1 #13 regression: ReadAll on short chunk returned nil error")
+		}
+		if _, err := rShort.Seek(-5, io.SeekStart); err == nil {
+			t.Fatal("P1 #13 regression: Seek(-5, SeekStart) accepted negative offset")
+		}
+
+		// 2-replica [short, full]: MUST fail over to full replica cleanly!
+		fcFailover := &comboMultiHostFilerClient{hosts: []string{shortSrv.URL[len("http://"):], fullSrv.URL[len("http://"):]}}
+		rFailover := filer.NewChunkStreamReader(fcFailover, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: 100}})
+		got, err := io.ReadAll(rFailover)
+		if err != nil || !bytes.Equal(got, fullData) {
+			t.Fatalf("P1 #13 regression: short replica failover got len=%d err=%v", len(got), err)
+		}
+	})
+
+	// --- P2 #31: Sparse holes (leading + interior) + logical totalSize ---
+	t.Run("P2_31_SparseHolesAndLogicalTotalSize", func(t *testing.T) {
+		util_http.InitGlobalHttpClient()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/1,01":
+				_, _ = w.Write([]byte("0123456789"))
+			case "/1,02":
+				_, _ = w.Write([]byte("ABCDEFGHIJ"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		fc := &staticLookupFilerClient{volHost: srv.URL[len("http://"):]}
+
+		// Leading hole [0, 100), chunk1 [100, 110), interior hole [110, 200), chunk2 [200, 210) => logical size 210.
+		r := filer.NewChunkStreamReader(fc, []*filer_pb.FileChunk{
+			{FileId: "1,01", Offset: 100, Size: 10},
+			{FileId: "1,02", Offset: 200, Size: 10},
+		})
+		endPos, err := r.Seek(0, io.SeekEnd)
+		if err != nil || endPos != 210 {
+			t.Fatalf("P2 #31 regression: Seek(0, SeekEnd) = (%d, %v), want (210, nil)", endPos, err)
+		}
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatalf("ReadAll on sparse file failed: %v", err)
+		}
+		want := make([]byte, 210)
+		copy(want[100:110], "0123456789")
+		copy(want[200:210], "ABCDEFGHIJ")
+		if !bytes.Equal(got, want) {
+			t.Fatalf("P2 #31 regression: sparse ReadAll mismatch (len=%d, want 210)", len(got))
+		}
+
+		// Backward ReadAt from chunk2 into interior hole and leading hole.
+		holeBuf := make([]byte, 20)
+		if n, err := r.ReadAt(holeBuf, 150); err != nil || n != 20 || !bytes.Equal(holeBuf, make([]byte, 20)) {
+			t.Fatalf("P2 #31 regression: backward ReadAt into interior hole returned (%d, %v)", n, err)
+		}
+		if n, err := r.ReadAt(holeBuf, 10); err != nil || n != 20 || !bytes.Equal(holeBuf, make([]byte, 20)) {
+			t.Fatalf("P2 #31 regression: backward ReadAt into leading hole returned (%d, %v)", n, err)
+		}
+	})
+
+	// --- P2 #30: >64 KiB manifest chunk fails over from corrupt-gzip replica 1 to healthy replica 2 ---
+	t.Run("P2_30_LargeManifestGzipFailover", func(t *testing.T) {
+		util_http.InitGlobalHttpClient()
+		manifest := &filer_pb.FileChunkManifest{}
+		for i := 0; i < 4000; i++ {
+			manifest.Chunks = append(manifest.Chunks, &filer_pb.FileChunk{
+				FileId: fmt.Sprintf("1,%08x", i+1),
+				Offset: int64(i * 1024),
+				Size:   1024,
+			})
+		}
+		raw, err := proto.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) <= 64*1024 {
+			t.Fatalf("test manifest too small (%d bytes), want > 64 KiB", len(raw))
+		}
+		var gz bytes.Buffer
+		zw := gzip.NewWriter(&gz)
+		_, _ = zw.Write(raw)
+		_ = zw.Close()
+		goodGz := gz.Bytes()
+		badGz := append([]byte(nil), goodGz...)
+		badGz[len(badGz)-2] ^= 0xFF // corrupt trailer after >64 KiB decompressed
+
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(badGz)
+		}))
+		defer badSrv.Close()
+		goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(goodGz)
+		}))
+		defer goodSrv.Close()
+
+		lookup := func(string) ([]string, error) {
+			return []string{badSrv.URL + "/1,9999", goodSrv.URL + "/1,9999"}, nil
+		}
+		resolved, _, err := filer.ResolveChunkManifest(lookup, []*filer_pb.FileChunk{
+			{FileId: "1,9999", Offset: 0, Size: 4000 * 1024, IsChunkManifest: true, IsCompressed: true},
+		}, 0, math.MaxInt64)
+		if err != nil {
+			t.Fatalf("P2 #30 regression: >64KiB manifest failed to fail over from corrupt-gzip replica 1: %v", err)
+		}
+		if len(resolved) != 4000 {
+			t.Fatalf("resolved %d chunks, want 4000", len(resolved))
 		}
 	})
 }

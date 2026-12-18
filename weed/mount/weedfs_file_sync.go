@@ -131,6 +131,7 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 		return fuse.EIO
 	}
 
+	var seqBeforeRPC uint64
 	err := wfs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
 		fh.entryLock.Lock()
@@ -180,6 +181,7 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 		})
 		// Clone before mapping UID/GID so concurrent Lookup/GetAttr readers
 		// never race with or observe filer-side IDs on the live handle entry.
+		seqBeforeRPC = fh.chunkSeq.Load()
 		reqEntry := proto.Clone(entry.GetEntry()).(*filer_pb.Entry)
 		fh.entryLock.Unlock()
 
@@ -205,7 +207,9 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 
 	if err == nil {
 		fh.entryLock.Lock()
-		fh.dirtyMetadata = false
+		if fh.chunkSeq.Load() == seqBeforeRPC {
+			fh.dirtyMetadata = false
+		}
 		fh.entryLock.Unlock()
 	}
 

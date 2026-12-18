@@ -218,16 +218,21 @@ func (wfs *WFS) RemoveXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr 
 			return fuse.EIO
 		}
 		fh.entryLock.RLock()
-		entry = fh.GetEntry().GetEntry()
+		le := fh.GetEntry()
+		le.RLock()
+		entry = le.Entry
 		if entry == nil || entry.Extended == nil {
+			le.RUnlock()
 			fh.entryLock.RUnlock()
 			return fuse.ENOATTR
 		}
 		if _, found := entry.Extended[XATTR_PREFIX+attr]; !found {
+			le.RUnlock()
 			fh.entryLock.RUnlock()
 			return fuse.ENOATTR
 		}
 		cloned := proto.Clone(entry).(*filer_pb.Entry)
+		le.RUnlock()
 		fh.entryLock.RUnlock()
 		delete(cloned.Extended, XATTR_PREFIX+attr)
 		if st := wfs.saveEntry(path, cloned); st != fuse.OK {

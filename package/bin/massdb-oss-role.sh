@@ -148,6 +148,9 @@ massdb_oss_check_dirs() {
 
 # 进程存在且不是僵尸
 massdb_oss_alive() {
+	case ${1:-} in
+	'' | 0* | *[!0-9]*) return 1 ;;
+	esac
 	local stat
 	stat=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
 	case $(massdb_oss_trim "$stat") in
@@ -216,11 +219,18 @@ massdb_oss_is_strict_global_flag() {
 	return 1
 }
 
+massdb_oss_is_known_role() {
+	case $1 in
+	master | volume | filer | s3) return 0 ;;
+	esac
+	return 1
+}
+
 # 进程是本角色的 oss：可执行文件名为 oss，第一个不以 - 开头的参数是本角色子命令。
 # 用于识别 pid 被别的进程复用的残留 pid 文件。无 /proc 时先用 ps -o comm= 校验
 # 可执行文件名，再按词法定位真实子命令（兼容安装路径或参数里含空格及其他角色名）。
 massdb_oss_is_ours() {
-	local word comm args rest i j next skip_next=0 after_global_eq=0 after_path_flag=0 last_path_val="" has_later_strict has_later_flag tokens=()
+	local word comm args rest i j k next skip_next=0 saw_dd=0 after_global_eq=0 after_path_flag=0 pending_path_flag=0 last_path_val="" has_later_strict has_later_flag has_later_role_flag has_later_role exec_idx=-1 tokens=() raw_tokens=()
 	if [ -r "/proc/$1/cmdline" ]; then
 		massdb_oss_proc_args "$1" || return 1
 		case ${PROC_ARGS[0]} in
@@ -232,14 +242,20 @@ massdb_oss_is_ours() {
 				skip_next=0
 				continue
 			fi
-			case $word in
-			-*)
-				if massdb_oss_is_global_value_flag "$word"; then
-					skip_next=1
+			if [ "$saw_dd" = 0 ]; then
+				if [ "$word" = "--" ]; then
+					saw_dd=1
+					continue
 				fi
-				continue
-				;;
-			esac
+				case $word in
+				-*)
+					if massdb_oss_is_global_value_flag "$word"; then
+						skip_next=1
+					fi
+					continue
+					;;
+				esac
+			fi
 			[ "$word" = "$ROLE" ]
 			return
 		done
@@ -258,65 +274,113 @@ massdb_oss_is_ours() {
 		rest=${args#"$comm "}
 	elif [ -n "${OSS_BIN:-}" ] && [ "${args#"$OSS_BIN "}" != "$args" ]; then
 		rest=${args#"$OSS_BIN "}
-	elif [ "${args#*"/bin/oss "}" != "$args" ]; then
-		rest=${args#*"/bin/oss "}
-	elif [ "${args#*"/oss "}" != "$args" ]; then
-		rest=${args#*"/oss "}
-	elif [ "${args#"oss "}" != "$args" ]; then
-		rest=${args#"oss "}
 	else
-		return 1
+		read -r -a raw_tokens <<<"$args"
+		for ((k = 0; k < ${#raw_tokens[@]}; k++)); do
+			case ${raw_tokens[k]} in
+			-*) break ;;
+			oss | */oss)
+				if [ "$exec_idx" -ge 0 ] && [ "$k" -gt 0 ] && massdb_oss_is_known_role "${raw_tokens[k - 1]}"; then
+					break
+				fi
+				exec_idx=$k
+				;;
+			esac
+		done
+		[ "$exec_idx" -ge 0 ] || return 1
+		for ((k = exec_idx + 1; k < ${#raw_tokens[@]}; k++)); do
+			tokens+=("${raw_tokens[k]}")
+		done
 	fi
-	read -r -a tokens <<<"$rest"
+	if [ "$exec_idx" -lt 0 ]; then
+		read -r -a tokens <<<"$rest"
+	fi
 	for ((i = 0; i < ${#tokens[@]}; i++)); do
 		word=${tokens[i]}
 		if [ "$skip_next" = 1 ]; then
 			skip_next=0
+			after_global_eq=1
+			if [ "$pending_path_flag" = 1 ]; then
+				after_path_flag=1
+				last_path_val=$word
+				pending_path_flag=0
+			fi
 			continue
 		fi
-		case $word in
-		-*)
-			if massdb_oss_is_global_value_flag "$word"; then
-				skip_next=1
-				after_path_flag=0
+		if [ "$saw_dd" = 0 ]; then
+			if [ "$word" = "--" ]; then
+				saw_dd=1
+				after_global_eq=0
 				continue
 			fi
-			if massdb_oss_is_global_flag "$word"; then
-				after_global_eq=1
-				case $word in
-				-logdir=* | --logdir=* | -config_dir=* | --config_dir=*)
-					after_path_flag=1
-					last_path_val=${word#*=}
-					;;
-				*)
+			case $word in
+			-*)
+				if massdb_oss_is_global_value_flag "$word"; then
+					skip_next=1
 					after_path_flag=0
 					last_path_val=""
-					;;
-				esac
-				continue
-			fi
-			return 1
-			;;
-		esac
-		if [ "$after_global_eq" = 0 ]; then
+					case $word in
+					-logdir | --logdir | -config_dir | --config_dir) pending_path_flag=1 ;;
+					*) pending_path_flag=0 ;;
+					esac
+					continue
+				fi
+				if massdb_oss_is_global_flag "$word"; then
+					after_global_eq=1
+					case $word in
+					-logdir=* | --logdir=* | -config_dir=* | --config_dir=*)
+						after_path_flag=1
+						last_path_val=${word#*=}
+						;;
+					*)
+						after_path_flag=0
+						last_path_val=""
+						;;
+					esac
+					continue
+				fi
+				return 1
+				;;
+			esac
+		fi
+		if [ "$saw_dd" = 1 ] || [ "$after_global_eq" = 0 ]; then
 			[ "$word" = "$ROLE" ]
 			return
 		fi
 		has_later_strict=0
 		has_later_flag=0
+		has_later_role_flag=0
+		has_later_role=0
 		for ((j = i + 1; j < ${#tokens[@]}; j++)); do
 			case ${tokens[j]} in
+			--)
+				has_later_strict=1
+				break
+				;;
 			-*)
 				has_later_flag=1
 				if massdb_oss_is_strict_global_flag "${tokens[j]}"; then
 					has_later_strict=1
 					break
 				fi
+				if massdb_oss_is_global_flag "${tokens[j]}"; then
+					for ((k = j + 1; k < ${#tokens[@]}; k++)); do
+						if massdb_oss_is_known_role "${tokens[k]}"; then
+							has_later_role_flag=1
+							break
+						fi
+					done
+				fi
+				;;
+			*)
+				if massdb_oss_is_known_role "${tokens[j]}"; then
+					has_later_role=1
+				fi
 				;;
 			esac
 		done
-		# 若后续仍有全局专用参数（如 -logdir= / -config_dir=），当前词必在全局参数值内部。
-		if [ "$has_later_strict" = 1 ]; then
+		# 若后续仍有全局专用参数（或 --），或全局参数后仍跟着角色子命令，当前词必在全局参数值内部。
+		if [ "$has_later_strict" = 1 ] || [ "$has_later_role_flag" = 1 ]; then
 			continue
 		fi
 		next=""
@@ -327,8 +391,9 @@ massdb_oss_is_ours() {
 			case $next in
 			-*) ;;
 			*)
-				# 后续仍有其他 -flag 时，当前词是前一个含空格全局路径的中间片段。
-				if [ "$has_later_flag" = 1 ]; then
+				# 后续仍有其他 -flag，或当前处于路径类全局参数值且后续出现已知角色子命令，则当前词仍是含空格路径的中间片段。
+				if [ "$has_later_flag" = 1 ] || { [ "$after_path_flag" = 1 ] && [ "$has_later_role" = 1 ]; }; then
+					last_path_val="$last_path_val $word"
 					continue
 				fi
 				;;
@@ -387,9 +452,22 @@ massdb_oss_write_dir_pid() {
 	return 1
 }
 
+massdb_oss_parse_grace() {
+	local g=${1:-2}
+	case $g in
+	'' | *[!0-9]*) printf '2' ;;
+	*)
+		g=$((10#$g))
+		[ "$g" -ge 1 ] || g=1
+		printf '%s' "$g"
+		;;
+	esac
+}
+
 massdb_oss_read_dir_pid_wait() {
-	local dir=$1 grace=$2 holder waited=0 max_ticks=$((grace * 10))
-	[ "$max_ticks" -ge 1 ] || max_ticks=1
+	local dir=$1 grace holder waited=0 max_ticks
+	grace=$(massdb_oss_parse_grace "$2")
+	max_ticks=$((grace * 10))
 	holder=$(cat "$dir/pid" 2>/dev/null || true)
 	holder=$(massdb_oss_trim "$holder")
 	while [ -z "$holder" ] && [ -d "$dir" ] && [ "$waited" -lt "$max_ticks" ]; do
@@ -411,75 +489,50 @@ massdb_oss_release_dir_if_ours() {
 	fi
 }
 
-massdb_oss_acquire_reclaim() {
-	local reclaim_dir=$1 grace=$2 sweep_dir="${1}.sweep" rholder sholder
-	if mkdir "$reclaim_dir" 2>/dev/null; then
-		if massdb_oss_write_dir_pid "$reclaim_dir" && [ "$(massdb_oss_trim "$(cat "$reclaim_dir/pid" 2>/dev/null || true)")" = "$$" ]; then
-			return 0
-		fi
-		massdb_oss_release_dir_if_ours "$reclaim_dir"
+massdb_oss_lock() {
+	local holder grace gate_file="${LOCK_DIR}.gate" gate_wait
+	grace=$(massdb_oss_parse_grace "${LOCK_EMPTY_GRACE_SECONDS:-2}")
+	gate_wait=$((grace + 5))
+
+	# 用 OS 内核 flock(2)（Linux flock / macOS lockf）串行化锁检查、陈旧锁清理与 mkdir+写 PID；
+	# gate_file 永不 unlink 以保证所有进程锁定同一 inode，且任何持锁者被 SIGKILL 时内核 0ms 释放，
+	# 彻底消除 .reclaim/.sweep 状态机的 TOCTOU 双持锁与永久死锁。
+	if ! { exec 9>>"$gate_file"; } 2>/dev/null; then
+		massdb_oss_err "无法打开锁门控文件 ${gate_file}"
 		return 1
 	fi
-	# 回收门控目录本身在持锁者被 SIGKILL 时可能残留（空目录或死 PID），按同样宽限期自愈。
-	rholder=$(massdb_oss_read_dir_pid_wait "$reclaim_dir" "$grace")
-	if [ -n "$rholder" ] && massdb_oss_alive "$rholder"; then
-		return 1
-	fi
-	if ! mkdir "$sweep_dir" 2>/dev/null; then
-		sholder=$(massdb_oss_read_dir_pid_wait "$sweep_dir" "$grace")
-		if [ -n "$sholder" ] && massdb_oss_alive "$sholder"; then
+	if command -v flock >/dev/null 2>&1; then
+		if ! flock -w "$gate_wait" 9; then
+			exec 9>&-
+			massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}）"
 			return 1
 		fi
-		rm -rf "$sweep_dir" 2>/dev/null || true
-		mkdir "$sweep_dir" 2>/dev/null || return 1
-	fi
-	massdb_oss_write_dir_pid "$sweep_dir" || true
-	rholder=$(massdb_oss_read_dir_pid_wait "$reclaim_dir" "$grace")
-	if [ -z "$rholder" ] || ! massdb_oss_alive "$rholder"; then
-		rm -rf "$reclaim_dir" 2>/dev/null || true
-		if mkdir "$reclaim_dir" 2>/dev/null; then
-			if massdb_oss_write_dir_pid "$reclaim_dir" && [ "$(massdb_oss_trim "$(cat "$reclaim_dir/pid" 2>/dev/null || true)")" = "$$" ]; then
-				massdb_oss_release_dir_if_ours "$sweep_dir"
-				return 0
-			fi
-			massdb_oss_release_dir_if_ours "$reclaim_dir"
+	elif command -v lockf >/dev/null 2>&1; then
+		if ! lockf -t "$gate_wait" 9; then
+			exec 9>&-
+			massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}）"
+			return 1
 		fi
 	fi
-	massdb_oss_release_dir_if_ours "$sweep_dir"
-	return 1
-}
 
-massdb_oss_lock() {
-	local holder reclaim_dir="${LOCK_DIR}.reclaim" grace="${LOCK_EMPTY_GRACE_SECONDS:-2}"
+	if [ -d "$LOCK_DIR" ]; then
+		holder=$(massdb_oss_read_dir_pid_wait "$LOCK_DIR" "$grace")
+		if [ -n "$holder" ] && massdb_oss_alive "$holder"; then
+			exec 9>&-
+			massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}，pid ${holder}）"
+			return 1
+		fi
+		rm -rf "$LOCK_DIR"
+	fi
 	if mkdir "$LOCK_DIR" 2>/dev/null; then
 		if massdb_oss_write_dir_pid "$LOCK_DIR" && [ "$(massdb_oss_trim "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)")" = "$$" ]; then
 			MASSDB_OSS_LOCK_HELD=1
+			exec 9>&-
 			return 0
 		fi
 		massdb_oss_release_dir_if_ours "$LOCK_DIR"
 	fi
-	holder=$(massdb_oss_read_dir_pid_wait "$LOCK_DIR" "$grace")
-	if [ -n "$holder" ] && massdb_oss_alive "$holder"; then
-		massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}，pid ${holder}）"
-		return 1
-	fi
-	# 用带 PID 自愈的原子回收门控目录串行化陈旧锁清理，并在门控内再次等待空锁宽限期，
-	# 彻底消除并发 rm -rf 的 TOCTOU 竞态与 SIGKILL 导致的 .reclaim 永久死锁。
-	if massdb_oss_acquire_reclaim "$reclaim_dir" "$grace"; then
-		holder=$(massdb_oss_read_dir_pid_wait "$LOCK_DIR" "$grace")
-		if [ "$(massdb_oss_trim "$(cat "$reclaim_dir/pid" 2>/dev/null || true)")" = "$$" ] && { [ -z "$holder" ] || ! massdb_oss_alive "$holder"; }; then
-			rm -rf "$LOCK_DIR"
-			if mkdir "$LOCK_DIR" 2>/dev/null; then
-				if massdb_oss_write_dir_pid "$LOCK_DIR" && [ "$(massdb_oss_trim "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)")" = "$$" ]; then
-					MASSDB_OSS_LOCK_HELD=1
-					massdb_oss_release_dir_if_ours "$reclaim_dir"
-					return 0
-				fi
-				massdb_oss_release_dir_if_ours "$LOCK_DIR"
-			fi
-		fi
-		massdb_oss_release_dir_if_ours "$reclaim_dir"
-	fi
+	exec 9>&-
 	massdb_oss_err "另一个启停操作正在进行（锁目录 ${LOCK_DIR}）"
 	return 1
 }

@@ -172,4 +172,9 @@ func TestRegression_P0_S3SinkCreateEntryPreservesErrLicenseDenied(t *testing.T) 
 	if err := mpSink.CreateEntry("/mp-denied.bin", mpEntry, nil); !errors.Is(err, util_http.ErrLicenseDenied) {
 		t.Fatalf("P1 #10 regression: concurrent multipart S3Sink.CreateEntry lost ErrLicenseDenied: %v", err)
 	}
+
+	// Root-fix: S3Sink.CreateEntry with entry.Attributes == nil must not panic.
+	if err := s3sink.CreateEntry("/nil-attrs.bin", &filer_pb.Entry{Name: "nil-attrs.bin", Content: []byte("ok")}, nil); err != nil {
+		t.Fatalf("S3Sink.CreateEntry with nil Attributes failed: %v", err)
+	}
 }

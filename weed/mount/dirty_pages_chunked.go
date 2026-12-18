@@ -55,11 +55,24 @@ func (pages *ChunkedDirtyPages) FlushData() error {
 	pages.uploadPipeline.FlushAll()
 	pages.errMu.Lock()
 	err := pages.lastErr
+	pages.lastErr = nil
 	pages.errMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("flush data: %v", err)
 	}
 	return nil
+}
+
+func (pages *ChunkedDirtyPages) Truncate(size int64) {
+	if !pages.hasWrites.Load() {
+		return
+	}
+	pages.uploadPipeline.Truncate(size)
+	if size == 0 {
+		pages.errMu.Lock()
+		pages.lastErr = nil
+		pages.errMu.Unlock()
+	}
 }
 
 func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64) {

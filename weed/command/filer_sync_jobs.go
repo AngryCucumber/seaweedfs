@@ -32,6 +32,9 @@ type MetadataProcessor struct {
 }
 
 func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs int64) *MetadataProcessor {
+	if concurrency <= 0 {
+		concurrency = 1
+	}
 	t := &MetadataProcessor{
 		fn:               fn,
 		activeJobs:       make(map[uint64]*filer_pb.SubscribeMetadataResponse),

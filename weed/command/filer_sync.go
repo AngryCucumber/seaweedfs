@@ -272,7 +272,7 @@ func doSubscribeFilerMetaChanges(clientId int32, clientEpoch int32, grpcDialOpti
 		return persistEventFn(resp)
 	}
 
-	if concurrency < 0 || concurrency > 1024 {
+	if concurrency <= 0 || concurrency > 1024 {
 		glog.Warningf("invalid concurrency value, using default: %d", DefaultConcurrencyLimit)
 		concurrency = DefaultConcurrencyLimit
 	}

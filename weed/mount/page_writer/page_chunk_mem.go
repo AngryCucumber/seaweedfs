@@ -94,6 +94,16 @@ func (mc *MemChunk) WrittenSize() int64 {
 	return mc.usage.WrittenSize()
 }
 
+func (mc *MemChunk) Truncate(size int64) {
+	mc.Lock()
+	defer mc.Unlock()
+
+	inner := size - int64(mc.logicChunkIndex)*mc.chunkSize
+	if inner < mc.chunkSize {
+		mc.usage.Truncate(inner)
+	}
+}
+
 func (mc *MemChunk) SaveContent(saveFn SaveToStorageFunc) {
 	mc.RLock()
 	defer mc.RUnlock()

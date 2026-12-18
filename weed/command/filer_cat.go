@@ -96,7 +96,11 @@ func runFilerCat(cmd *Command, args []string) bool {
 		}
 		fmt.Printf("saving %s to %s\n", filerSource, *filerCat.output)
 		var useTemp bool
-		targetPath, useTemp = resolveFilerCatTarget(*filerCat.output)
+		var resolveErr error
+		targetPath, useTemp, resolveErr = resolveFilerCatTarget(*filerCat.output)
+		if resolveErr != nil {
+			return nil, fmt.Errorf("resolve output %s: %w", *filerCat.output, resolveErr)
+		}
 		if !useTemp {
 			// Non-regular targets (e.g. /dev/null or FIFOs) are opened directly
 			// without sibling temp files or os.Rename.
@@ -172,24 +176,6 @@ func runFilerCat(cmd *Command, args []string) bool {
 	return true
 }
 
-func resolveFilerCatTarget(fileName string) (targetPath string, useTemp bool) {
-	if lfi, lerr := os.Lstat(fileName); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
-		if realPath, evalErr := filepath.EvalSymlinks(fileName); evalErr == nil {
-			if fi, statErr := os.Stat(realPath); statErr == nil && !fi.Mode().IsRegular() {
-				return realPath, false
-			}
-			return realPath, true
-		}
-		if linkDst, rerr := os.Readlink(fileName); rerr == nil {
-			if !filepath.IsAbs(linkDst) {
-				linkDst = filepath.Join(filepath.Dir(fileName), linkDst)
-			}
-			return filepath.Clean(linkDst), true
-		}
-		return fileName, false
-	}
-	if fi, statErr := os.Stat(fileName); statErr == nil && !fi.Mode().IsRegular() {
-		return fileName, false
-	}
-	return fileName, true
+func resolveFilerCatTarget(fileName string) (targetPath string, useTemp bool, err error) {
+	return util.ResolveOutputTarget(fileName)
 }

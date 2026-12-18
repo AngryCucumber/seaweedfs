@@ -43,9 +43,23 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		return 0, fuse.EBADF
 	}
 
-	// lock source and target file handles
-	fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
-	defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
+	// Lock source and target file handles in canonical ascending FileHandleId
+	// order so concurrent opposing CopyFileRange(A->B) and CopyFileRange(B->A)
+	// calls cannot AB-BA deadlock.
+	if fhIn.fh == fhOut.fh {
+		fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
+		defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
+	} else if fhIn.fh < fhOut.fh {
+		fhInActiveLock := fhIn.wfs.fhLockTable.AcquireLock("CopyFileRange", fhIn.fh, util.SharedLock)
+		defer fhIn.wfs.fhLockTable.ReleaseLock(fhIn.fh, fhInActiveLock)
+		fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
+		defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
+	} else {
+		fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
+		defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
+		fhInActiveLock := fhIn.wfs.fhLockTable.AcquireLock("CopyFileRange", fhIn.fh, util.SharedLock)
+		defer fhIn.wfs.fhLockTable.ReleaseLock(fhIn.fh, fhInActiveLock)
+	}
 
 	fhOut.entryLock.RLock()
 	outEntry := fhOut.GetEntry().GetEntry()
@@ -53,11 +67,6 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	fhOut.entryLock.RUnlock()
 	if outEntry == nil {
 		return 0, fuse.ENOENT
-	}
-
-	if fhIn.fh != fhOut.fh {
-		fhInActiveLock := fhIn.wfs.fhLockTable.AcquireLock("CopyFileRange", fhIn.fh, util.SharedLock)
-		defer fhIn.wfs.fhLockTable.ReleaseLock(fhIn.fh, fhInActiveLock)
 	}
 
 	var inIsDir bool
@@ -105,17 +114,31 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 
 	// put data at the specified offset in target file
 	fhOut.dirtyPages.writerPattern.MonitorWriteAt(int64(in.OffOut), int(in.Len))
-	tsNs := fhOut.writeTsNs()
+	var inlineBytes []byte
 	fhOut.entryLock.Lock()
+	if existing := fhOut.entry.Content; len(existing) > 0 && (in.OffOut > 0 || int64(len(existing)) > totalRead) {
+		// Promote existing inline bytes to dirtyPages with an older timestamp
+		// before clearing Content so bytes outside [OffOut, OffOut+totalRead)
+		// are preserved rather than silently zeroed.
+		inlineBytes = append([]byte(nil), existing...)
+	}
 	fhOut.entry.Content = nil
 	fhOut.clearHiddenContent(fhOut.entry.GetEntry())
-	fhOut.entry.Attributes.FileSize = uint64(max(int64(in.OffOut)+totalRead, int64(fhOut.entry.Attributes.FileSize)))
+	if fhOut.entry.Attributes != nil {
+		fhOut.entry.Attributes.Md5 = nil
+		fhOut.entry.Attributes.FileSize = uint64(max(int64(in.OffOut)+totalRead, int64(fhOut.entry.Attributes.FileSize)))
+	}
 	fhOut.dirtyMetadata = true
 	if totalRead > 0 && in.OffOut <= 512 {
 		fhOut.contentType = http.DetectContentType(data)
 	}
 	fhOut.entryLock.Unlock()
-	fhOut.dirtyPages.AddPage(int64(in.OffOut), data, fhOut.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
+	if len(inlineBytes) > 0 {
+		inlineTsNs := fhOut.writeTsNs()
+		fhOut.dirtyPages.AddPage(0, inlineBytes, false, inlineTsNs)
+	}
+	copyTsNs := fhOut.writeTsNs()
+	fhOut.dirtyPages.AddPage(int64(in.OffOut), data, fhOut.dirtyPages.writerPattern.IsSequentialMode(), copyTsNs)
 	written = uint32(totalRead)
 
 	return written, fuse.OK

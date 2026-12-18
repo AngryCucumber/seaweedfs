@@ -82,6 +82,17 @@ func getAuthenticatedWithHeader(url, jwt string, header http.Header) ([]byte, bo
 	}
 	defer CloseResponse(response)
 
+	if err := LicenseDenied(url, response); err != nil {
+		return nil, false, err
+	}
+	if response.StatusCode >= 400 {
+		if response.StatusCode == http.StatusNotFound {
+			return nil, true, fmt.Errorf("%s: %s: %w", url, response.Status, ErrNotFound)
+		}
+		retryable := response.StatusCode >= 499
+		return nil, retryable, fmt.Errorf("%s: %s", url, response.Status)
+	}
+
 	var reader io.ReadCloser
 	switch response.Header.Get("Content-Encoding") {
 	case "gzip":
@@ -95,15 +106,8 @@ func getAuthenticatedWithHeader(url, jwt string, header http.Header) ([]byte, bo
 	}
 
 	b, err := io.ReadAll(reader)
-	if err := LicenseDenied(url, response); err != nil {
-		return nil, false, err
-	}
-	if response.StatusCode >= 400 {
-		retryable := response.StatusCode >= 500
-		return nil, retryable, fmt.Errorf("%s: %s", url, response.Status)
-	}
 	if err != nil {
-		return nil, false, err
+		return nil, true, err
 	}
 	return b, false, nil
 }
@@ -456,8 +460,8 @@ func readEncryptedUrl(fileUrl, jwt string, header http.Header, cipherKey []byte,
 			return true, fmt.Errorf("unzip decrypt %s: %w", fileUrl, err)
 		}
 	}
-	if len(decryptedData) < int(offset)+size {
-		return true, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, int(offset)+size)
+	if offset < 0 || size < 0 || offset > int64(len(decryptedData)) || size > len(decryptedData)-int(offset) {
+		return true, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, offset+int64(size))
 	}
 	if isFullChunk {
 		// Only the first size bytes of a chunk truncated in place, as in

@@ -428,17 +428,42 @@ func TestComboRegression_CommandPendingWatermarkSymlinkAndCanonicalPath(t *testi
 	if err := os.Symlink(realFile, symToFile); err != nil {
 		t.Fatal(err)
 	}
-	gotTarget, useTemp := resolveFilerCatTarget(symToFile)
+	gotTarget, useTemp, resolveErr := resolveFilerCatTarget(symToFile)
 	evalReal, _ := filepath.EvalSymlinks(realFile)
-	if !useTemp || gotTarget != evalReal {
-		t.Fatalf("P2 #7 regression: resolveFilerCatTarget(symlink->file) = (%q, %v), want (%q, true)", gotTarget, useTemp, evalReal)
+	if resolveErr != nil || !useTemp || gotTarget != evalReal {
+		t.Fatalf("P2 #7 regression: resolveFilerCatTarget(symlink->file) = (%q, %v, %v), want (%q, true, nil)", gotTarget, useTemp, resolveErr, evalReal)
 	}
 	symToNull := filepath.Join(dir, "link-null")
 	if err := os.Symlink(os.DevNull, symToNull); err != nil {
 		t.Fatal(err)
 	}
-	if _, useTempNull := resolveFilerCatTarget(symToNull); useTempNull {
-		t.Fatal("P2 #7 regression: resolveFilerCatTarget(symlink->/dev/null) returned useTemp=true")
+	if _, useTempNull, nullErr := resolveFilerCatTarget(symToNull); nullErr != nil || useTempNull {
+		t.Fatalf("P2 #7 regression: resolveFilerCatTarget(symlink->/dev/null) = (useTemp=%v, err=%v), want (false, nil)", useTempNull, nullErr)
+	}
+
+	// Root-fix P1 #23: multi-hop dangling symlink & symlink loop in resolveFilerCatTarget.
+	loopA := filepath.Join(dir, "cat-loopA")
+	loopB := filepath.Join(dir, "cat-loopB")
+	_ = os.Symlink(loopB, loopA)
+	_ = os.Symlink(loopA, loopB)
+	if _, _, lerr := resolveFilerCatTarget(loopA); lerr == nil {
+		t.Fatal("P1 #23 regression: resolveFilerCatTarget accepted symlink loop")
+	}
+	subReal := filepath.Join(dir, "real-sub")
+	subOther := filepath.Join(dir, "other-sub")
+	_ = os.MkdirAll(subReal, 0755)
+	_ = os.MkdirAll(subOther, 0755)
+	linkDir := filepath.Join(dir, "link-sub")
+	_ = os.Symlink(subReal, linkDir)
+	hop2 := filepath.Join(subReal, "hop2")
+	hop1 := filepath.Join(linkDir, "hop1")
+	_ = os.Symlink("../other-sub/out.bin", hop2)
+	_ = os.Symlink("hop2", hop1)
+	gotHop, hopTemp, hopErr := resolveFilerCatTarget(hop1)
+	wantOtherDir, _ := filepath.EvalSymlinks(subOther)
+	wantHop := filepath.Join(wantOtherDir, "out.bin")
+	if hopErr != nil || !hopTemp || gotHop != wantHop {
+		t.Fatalf("P1 #23 regression: 2-hop symlink inside symlinked dir = (%q, %v, %v), want (%q, true, nil)", gotHop, hopTemp, hopErr, wantHop)
 	}
 
 	// P3 #11a: Remote gateway non-canonical mount paths ("/prefix//" vs "/prefix/.") recognized as same destination.
@@ -487,5 +512,76 @@ func TestComboRegression_CommandPendingWatermarkSymlinkAndCanonicalPath(t *testi
 	}
 	if _, ok := memClient.objects[canonicalKey]; !ok {
 		t.Fatalf("P3 #11a regression: non-canonical same-dest rename deleted object %s; ops=%v", canonicalKey, memClient.ops)
+	}
+
+	// Root-fix P2 #35: shouldSendToRemote==true (Mtime 200 > RemoteMtime 100) with leading-slash mismatch
+	// ("prefix//" vs "/prefix/.") must STILL recognize same destination and NOT delete the object!
+	lis2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv2 := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv2, &stubRemoteGatewayFiler{})
+	go gSrv2.Serve(lis2)
+	defer gSrv2.Stop()
+	addr2 := string(pb.NewServerAddress("127.0.0.1", 0, lis2.Addr().(*net.TCPAddr).Port))
+	opt2 := &RemoteGatewayOptions{
+		filerAddress:             &addr2,
+		grpcDialOption:           grpc.WithTransportCredentials(insecure.NewCredentials()),
+		createBucketAt:           &empty,
+		createBucketRandomSuffix: &falseVal,
+		include:                  &empty,
+		exclude:                  &empty,
+		bucketsDir:               "/buckets",
+		mappings: &remote_pb.RemoteStorageMapping{
+			Mappings: map[string]*remote_pb.RemoteStorageLocation{
+				"/buckets/b1": {Name: "rs2", Bucket: "shared-bkt", Path: "prefix//"},
+				"/buckets/b2": {Name: "rs2", Bucket: "shared-bkt", Path: "/prefix/."},
+			},
+		},
+		remoteConfs: map[string]*remote_pb.RemoteConf{
+			"rs2": {Name: "rs2", Type: storeType},
+		},
+	}
+	fn2, err := opt2.makeBucketedEventProcessor(&source.FilerSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fn2(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/buckets/b1",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry:      &filer_pb.Entry{Name: "doc.txt", Content: []byte("updated-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 200}},
+			NewEntry:      &filer_pb.Entry{Name: "doc.txt", Content: []byte("updated-data"), Attributes: &filer_pb.FuseAttributes{Mtime: 200}, RemoteEntry: &filer_pb.RemoteEntry{StorageName: "rs2", RemoteMtime: 100}},
+			NewParentPath: "/buckets/b2",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := memClient.objects[canonicalKey]; !ok {
+		t.Fatalf("P2 #35 regression: leading-slash mismatch (\"prefix//\" vs \"/prefix/.\") with shouldSendToRemote=true deleted %s; ops=%v", canonicalKey, memClient.ops)
+	}
+
+	// Root-fix P1 #25: NewMetadataProcessor with concurrency <= 0 must clamp to >= 1 and never deadlock.
+	for _, badConc := range []int{0, -3} {
+		done := make(chan struct{})
+		procZero := NewMetadataProcessor(func(*filer_pb.SubscribeMetadataResponse) error {
+			close(done)
+			return nil
+		}, badConc, 0)
+		procZero.AddSyncJob(&filer_pb.SubscribeMetadataResponse{
+			Directory: "/d",
+			TsNs:      100,
+			EventNotification: &filer_pb.EventNotification{
+				NewParentPath: "/d",
+				NewEntry:      &filer_pb.Entry{Name: "x"},
+			},
+		})
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			procZero.Close()
+			t.Fatalf("P1 #25 regression: NewMetadataProcessor(concurrency=%d) deadlocked", badConc)
+		}
+		procZero.Close()
 	}
 }

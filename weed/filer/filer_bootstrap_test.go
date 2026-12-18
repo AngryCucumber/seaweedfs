@@ -233,7 +233,11 @@ func TestBootstrapFreshStoreUntilFinished(t *testing.T) {
 		t.Fatalf("log gap: %v", err)
 	}
 	peer.mu.Lock()
-	peer.logDays = []string{since.UTC().Format("2006-01-02"), since.UTC().Add(24 * time.Hour).Format("2006-01-02")}
+	today := since.UTC().Format("2006-01-02")
+	peer.logDays = []string{today, since.UTC().Add(24 * time.Hour).Format("2006-01-02")}
+	peer.logFiles = map[string][]string{
+		today: {since.UTC().Format("15-04") + ".00000001"},
+	}
 	peer.mu.Unlock()
 	if err := f2.MaybeBootstrapFromOnePeer(ctx, self, nodes, since2); err != nil {
 		t.Fatal(err)

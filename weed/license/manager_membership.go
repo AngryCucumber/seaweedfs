@@ -91,14 +91,24 @@ func (m *Manager) probePeer(id, _ string) error {
 	return nil
 }
 
-// ProbeMaster checks that a prospective master peer at address responds to a
-// peer GetLicense RPC before removing an existing voter to free a license slot.
+type peerProber interface {
+	Probe(ctx context.Context, peer string) error
+}
+
+// ProbeMaster checks that a prospective master peer at address responds over
+// gRPC before removing an existing voter to free a license slot. Uses the
+// public GetLicense status RPC when available so a fresh replacement master
+// whose -peers excludes the outgoing leader does not reject the probe with
+// PermissionDenied.
 func (m *Manager) ProbeMaster(ctx context.Context, address string) error {
 	if m.peers == nil {
 		return nil
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, peerRPCTimeout)
 	defer cancel()
+	if prober, ok := m.peers.(peerProber); ok {
+		return prober.Probe(probeCtx, address)
+	}
 	_, err := m.peers.GetLicense(probeCtx, address)
 	return err
 }
@@ -345,10 +355,15 @@ func (m *Manager) DisconnectNode(t NodeType, addr string) {
 	}
 	delete(m.conns, key)
 	delete(m.connInstance, key)
-	// Check both leadership and reconciliation inside m.mu so neither a
-	// follower nor an unreconciled new leader mutates its synced ledger copy
-	// (which could otherwise forge a colliding LedgerVersion in an older term).
-	if !m.raft.IsLeader() || m.reconciled.Load() != m.raft.Term()+1 {
+	// Check leadership and that reconcile has already established this term's
+	// exclusive ledger epoch (m.epochFor == term+1) inside m.mu:
+	// - Before reconcile commits Phase A (m.epochFor != term+1), returning early
+	//   prevents forging a colliding LedgerVersion in a previous leader's term,
+	//   and Phase A will mark the node offline from m.conns.
+	// - Once Phase A sets m.epochFor == term+1 (including during m.commit()),
+	//   mutating m.ledger uses this leader's exclusive epoch and never drops a
+	//   disconnect arriving during the commit RPC window.
+	if !m.raft.IsLeader() || m.epochFor != m.raft.Term()+1 {
 		return
 	}
 	if m.ledger.Disconnect(t, addr, m.now()) {

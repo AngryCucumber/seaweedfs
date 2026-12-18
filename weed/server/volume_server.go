@@ -292,12 +292,12 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 	_, ok := vs.knownVolServers[target]
 	if ok {
 		delete(vs.knownVolDenied, target)
-	} else if refreshSeq == vs.knownVolAppliedSeq {
+	} else if refreshedAt.Sub(vs.knownVolRefreshedAt) < negCacheTTL {
 		if vs.knownVolDenied == nil {
 			vs.knownVolDenied = make(map[string]time.Time)
 		}
 		if len(vs.knownVolDenied) < maxNegCacheSize {
-			vs.knownVolDenied[target] = refreshedAt
+			vs.knownVolDenied[target] = vs.knownVolRefreshedAt
 		}
 	}
 	vs.knownVolMu.Unlock()

@@ -2,6 +2,7 @@ package filer
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -252,7 +253,9 @@ func doNewChunkStreamReader(lookupFileIdFn wdclient.LookupFileIdFunctionType, ch
 	var totalSize int64
 	for x := chunkViews.Front(); x != nil; x = x.Next {
 		chunk := x.Value
-		totalSize += int64(chunk.ViewSize)
+		if end := chunk.ViewOffset + int64(chunk.ViewSize); end > totalSize {
+			totalSize = end
+		}
 	}
 
 	return &ChunkStreamReader{
@@ -331,6 +334,9 @@ func (c *ChunkStreamReader) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekEnd:
 		offset = c.totalSize + offset
 	}
+	if offset < 0 {
+		return 0, errors.New("ChunkStreamReader.Seek: negative position")
+	}
 	if offset > c.totalSize {
 		err = io.ErrUnexpectedEOF
 	} else {
@@ -345,11 +351,29 @@ func insideChunk(offset int64, chunk *ChunkView) bool {
 	return chunk.ViewOffset <= offset && offset < chunk.ViewOffset+int64(chunk.ViewSize)
 }
 
+func (c *ChunkStreamReader) fillHole(offset, nextChunkStart int64) error {
+	const maxHoleBuf = 64 * 1024
+	holeLen := nextChunkStart - offset
+	if holeLen > maxHoleBuf {
+		holeLen = maxHoleBuf
+	}
+	c.buffer = make([]byte, holeLen)
+	c.bufferOffset = offset
+	c.chunk = ""
+	return nil
+}
+
 func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	if c.initErr != nil {
 		return c.initErr
 	}
-	// stay in the same chunk
+	if offset < 0 {
+		return errors.New("ChunkStreamReader: negative offset")
+	}
+	if offset >= c.totalSize {
+		return io.EOF
+	}
+	// stay in the same chunk or synthesized hole
 	if len(c.buffer) > 0 && c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
 		return nil
 	}
@@ -374,7 +398,15 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 				return nil
 			}
 			if offset >= chunk.ViewOffset+int64(chunk.ViewSize) {
+				if p.Next != nil {
+					c.chunkView = p.Next
+					return c.fillHole(offset, p.Next.Value.ViewOffset)
+				}
 				return io.EOF
+			}
+			if p.Prev == nil {
+				c.chunkView = p
+				return c.fillHole(offset, chunk.ViewOffset)
 			}
 			p = p.Prev
 		}
@@ -390,7 +422,8 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 			return nil
 		}
 		if offset < chunk.ViewOffset {
-			return io.EOF
+			c.chunkView = p
+			return c.fillHole(offset, chunk.ViewOffset)
 		}
 		p = p.Next
 	}
@@ -414,6 +447,10 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		shouldRetry, err = util_http.ReadUrlAsStreamBufferedWithHeader(urlString+"?readDeleted=true", "", internalReadHeader(), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
 			buffer.Write(data)
 		})
+		if err == nil && buffer.Len() < int(chunkView.ViewSize) {
+			err = fmt.Errorf("short chunk read %s from %s: got %d, want %d", chunkView.FileId, urlString, buffer.Len(), chunkView.ViewSize)
+			shouldRetry = true
+		}
 		if !shouldRetry {
 			break
 		}
@@ -427,7 +464,11 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	if err != nil {
 		return err
 	}
-	c.buffer = buffer.Bytes()
+	data := buffer.Bytes()
+	if len(data) > int(chunkView.ViewSize) {
+		data = data[:chunkView.ViewSize]
+	}
+	c.buffer = data
 	c.bufferOffset = chunkView.ViewOffset
 	c.chunk = chunkView.FileId
 

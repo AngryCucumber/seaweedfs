@@ -110,12 +110,28 @@ func fetchWholeChunk(bytesBuffer *bytes.Buffer, lookupFileIdFn wdclient.LookupFi
 		return err
 	}
 	// Manifest chunks hold only chunk ids; the filer reads them with its
-	// internal read token (plan 1.4).
-	err = retriedStreamFetchChunkData(bytesBuffer, urlStrings, "", internalReadHeader(), cipherKey, isGzipped, true, 0, 0)
-	if err != nil {
-		return err
+	// internal read token (plan 1.4). Because the entire manifest is buffered
+	// and reset on retry, a mid-stream gzip error on one replica safely fails
+	// over to another replica even when the manifest exceeds 64 KiB.
+	var shouldRetry bool
+	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+		for _, urlString := range urlStrings {
+			bytesBuffer.Reset()
+			shouldRetry, err = util_http.ReadUrlAsStreamBufferedWithHeader(urlString+"?readDeleted=true", "", internalReadHeader(), cipherKey, isGzipped, true, 0, 0, func(data []byte) {
+				bytesBuffer.Write(data)
+			})
+			if err == nil {
+				return nil
+			}
+			glog.V(0).Infof("read manifest %s from %s failed, err: %v", fileId, urlString, err)
+			if !shouldRetry {
+				return err
+			}
+		}
+		glog.V(0).Infof("retry reading manifest %s in %v", fileId, waitTime)
+		time.Sleep(waitTime)
 	}
-	return nil
+	return err
 }
 
 func fetchChunkRange(buffer []byte, lookupFileIdFn wdclient.LookupFileIdFunctionType, fileId string, cipherKey []byte, isGzipped bool, offset int64) (int, error) {

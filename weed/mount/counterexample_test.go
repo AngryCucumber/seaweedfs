@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -565,10 +566,11 @@ func TestRegression_P1_MountDoFlushVsLookupNoDataRace(t *testing.T) {
 
 type comboMountFilerServer struct {
 	filer_pb.UnimplementedSeaweedFilerServer
-	mu          sync.Mutex
-	volHost     string
-	nextFid     atomic.Int64
-	lastCreated *filer_pb.Entry
+	mu            sync.Mutex
+	volHost       string
+	nextFid       atomic.Int64
+	lastCreated   *filer_pb.Entry
+	onCreateEntry func(*filer_pb.CreateEntryRequest)
 }
 
 func (s *comboMountFilerServer) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
@@ -582,7 +584,11 @@ func (s *comboMountFilerServer) AssignVolume(context.Context, *filer_pb.AssignVo
 func (s *comboMountFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
 	s.mu.Lock()
 	s.lastCreated = proto.Clone(req.Entry).(*filer_pb.Entry)
+	cb := s.onCreateEntry
 	s.mu.Unlock()
+	if cb != nil {
+		cb(req)
+	}
 	return &filer_pb.CreateEntryResponse{}, nil
 }
 
@@ -861,5 +867,303 @@ func TestComboRegression_MountSetAttrDoFlushAndDataRaces(t *testing.T) {
 		time.Sleep(350 * time.Millisecond)
 		close(stop)
 		wg.Wait()
+	})
+}
+
+// TestRootFix_MountTruncationLocksAndRaces covers Round-3 Step 5 root fixes:
+//   - P1 #14: SetAttr(size=0) discards/drains dirtyPages and SetAttr(0<size<cur) flushes before cutting chunks
+//   - P1 #15: ChunkedDirtyPages.FlushData clears lastErr so transient upload failure does not brick handle
+//   - P1 #16: Opposing concurrent CopyFileRange(A->B) and CopyFileRange(B->A) never AB-BA deadlock
+//   - P1 #17: CopyFileRange into inline target preserves prefix/suffix outside [OffOut, OffOut+Len)
+//   - P1 #18: Late addUploadedChunk during doFlush CreateEntry RPC keeps dirtyMetadata=true
+//   - P1 #19: AcquireHandle WORM check is race-free under concurrent SetAttr/doFlush
+//   - P1 #20: UploadPipeline.moveToSealed atomic uploaderCount is race-free under -race
+//   - P2 #29: Mixed inline+chunked SetAttr clears stale Md5 and inline promotion uses fh.writeTsNs()
+func TestRootFix_MountTruncationLocksAndRaces(t *testing.T) {
+	// --- P1 #14: SetAttr(0) & partial SetAttr(size < cur) vs dirtyPages ---
+	t.Run("P1_14_SetAttrTruncateSynchronizesDirtyPages", func(t *testing.T) {
+		var mu sync.Mutex
+		stored := make(map[string][]byte)
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost || r.Method == http.MethodPut {
+				mr, err := r.MultipartReader()
+				var body []byte
+				if err == nil {
+					if part, perr := mr.NextPart(); perr == nil {
+						body, _ = io.ReadAll(part)
+					}
+				}
+				mu.Lock()
+				stored[r.URL.Path] = body
+				mu.Unlock()
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"size":%d}`, len(body))
+				return
+			}
+			mu.Lock()
+			body := stored[r.URL.Path]
+			mu.Unlock()
+			if body == nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		})
+
+		// 14a: Write dirty pages -> SetAttr(0) -> SetAttr(10) -> Read must return 10 zeros!
+		fh1 := wfs.testOpen("/d/t0", &filer_pb.Entry{
+			Name:       "t0",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 0},
+		})
+		if n, st := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh1.fh), Offset: 0, Size: 10}, []byte("SECRETBYTE")); st != fuse.OK || n != 10 {
+			t.Fatalf("Write failed: n=%d st=%v", n, st)
+		}
+		var out fuse.AttrOut
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh1.inode}, Valid: fuse.FATTR_SIZE, Size: 0}}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(0) failed: %v", st)
+		}
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh1.inode}, Valid: fuse.FATTR_SIZE, Size: 10}}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(10) failed: %v", st)
+		}
+		buf := make([]byte, 10)
+		rr, st := wfs.Read(nil, &fuse.ReadIn{Fh: uint64(fh1.fh), Offset: 0, Size: 10}, buf)
+		if st != fuse.OK {
+			t.Fatalf("Read failed: %v", st)
+		}
+		got, _ := rr.Bytes(buf)
+		if !bytes.Equal(got, make([]byte, 10)) {
+			t.Fatalf("P1 #14a regression: SetAttr(0)+extend resurrected dirty bytes %q", got)
+		}
+
+		// 14b: Write "0123456789" -> SetAttr(5) -> SetAttr(10) -> Read must return "01234\x00\x00\x00\x00\x00"!
+		fh2 := wfs.testOpen("/d/t5", &filer_pb.Entry{
+			Name:       "t5",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 0},
+		})
+		if n, st := wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh2.fh), Offset: 0, Size: 10}, []byte("0123456789")); st != fuse.OK || n != 10 {
+			t.Fatalf("Write failed: n=%d st=%v", n, st)
+		}
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh2.inode}, Valid: fuse.FATTR_SIZE, Size: 5}}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(5) failed: %v", st)
+		}
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh2.inode}, Valid: fuse.FATTR_SIZE, Size: 10}}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(10) failed: %v", st)
+		}
+		buf2 := make([]byte, 10)
+		rr2, st := wfs.Read(nil, &fuse.ReadIn{Fh: uint64(fh2.fh), Offset: 0, Size: 10}, buf2)
+		if st != fuse.OK {
+			t.Fatalf("Read failed: %v", st)
+		}
+		got2, _ := rr2.Bytes(buf2)
+		want2 := []byte("01234\x00\x00\x00\x00\x00")
+		if !bytes.Equal(got2, want2) {
+			t.Fatalf("P1 #14b regression: partial SetAttr(5)+extend got %q, want %q", got2, want2)
+		}
+	})
+
+	// --- P1 #15: Transient upload failure does not permanently brick handle ---
+	t.Run("P1_15_TransientFlushErrorRecovers", func(t *testing.T) {
+		var failUpload atomic.Bool
+		failUpload.Store(true)
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if failUpload.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":4}`))
+		})
+		fh := wfs.testOpen("/d/transient", &filer_pb.Entry{
+			Name:       "transient",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 0},
+		})
+		_, _ = wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 0, Size: 4}, []byte("aaaa"))
+		if st := wfs.doFlush(fh, 0, 0); st != fuse.EIO {
+			t.Fatalf("expected EIO during transient upload error, got %v", st)
+		}
+		failUpload.Store(false)
+		_, _ = wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: 0, Size: 4}, []byte("bbbb"))
+		if st := wfs.doFlush(fh, 0, 0); st != fuse.OK {
+			t.Fatalf("P1 #15 regression: handle stayed permanently bricked after transient upload failure: got %v", st)
+		}
+	})
+
+	// --- P1 #16 & P1 #17: CopyFileRange opposing concurrency (no AB-BA deadlock) + inline preservation ---
+	t.Run("P1_16_And_P1_17_CopyFileRangeLockOrderAndInline", func(t *testing.T) {
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":10}`))
+		})
+		fhSrc := wfs.testOpen("/d/cfr_src", &filer_pb.Entry{
+			Name:       "cfr_src",
+			Content:    []byte("XYZ"),
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3},
+		})
+		fhDst := wfs.testOpen("/d/cfr_dst", &filer_pb.Entry{
+			Name:       "cfr_dst",
+			Content:    []byte("0123456789"),
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10},
+		})
+		// P1 #17: partial CopyFileRange into inline file preserves surrounding bytes.
+		written, st := wfs.CopyFileRange(nil, &fuse.CopyFileRangeIn{
+			FhIn: uint64(fhSrc.fh), OffIn: 0, FhOut: uint64(fhDst.fh), OffOut: 3, Len: 3,
+		})
+		if st != fuse.OK || written != 3 {
+			t.Fatalf("CopyFileRange failed: written=%d st=%v", written, st)
+		}
+		buf := make([]byte, 10)
+		rr, st := wfs.Read(nil, &fuse.ReadIn{Fh: uint64(fhDst.fh), Offset: 0, Size: 10}, buf)
+		if st != fuse.OK {
+			t.Fatalf("Read failed: %v", st)
+		}
+		got, _ := rr.Bytes(buf)
+		if string(got) != "012XYZ6789" {
+			t.Fatalf("P1 #17 regression: CopyFileRange wiped inline target bytes: got %q, want %q", got, "012XYZ6789")
+		}
+
+		// P1 #16: opposing CopyFileRange(A->B) & CopyFileRange(B->A) never AB-BA deadlock!
+		fhA := wfs.testOpen("/d/cfr_a", &filer_pb.Entry{Name: "cfr_a", Content: []byte("aaaa"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4}})
+		fhB := wfs.testOpen("/d/cfr_b", &filer_pb.Entry{Name: "cfr_b", Content: []byte("bbbb"), Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4}})
+		done := make(chan struct{})
+		go func() {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 150; i++ {
+					_, _ = wfs.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(fhA.fh), FhOut: uint64(fhB.fh), Len: 4})
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 150; i++ {
+					_, _ = wfs.CopyFileRange(nil, &fuse.CopyFileRangeIn{FhIn: uint64(fhB.fh), FhOut: uint64(fhA.fh), Len: 4})
+				}
+			}()
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("P1 #16 regression: opposing CopyFileRange(A->B) & CopyFileRange(B->A) AB-BA deadlocked")
+		}
+	})
+
+	// --- P1 #18: Late addUploadedChunk during doFlush CreateEntry RPC keeps dirtyMetadata=true ---
+	t.Run("P1_18_LateChunkDuringCreateEntryKeepsDirtyMetadata", func(t *testing.T) {
+		wfs, filerSrv := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":4}`))
+		})
+		fh := wfs.testOpen("/d/latechunk", &filer_pb.Entry{
+			Name:       "latechunk",
+			Chunks:     []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 4, ModifiedTsNs: 100}},
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4},
+		})
+		fh.dirtyMetadata = true
+		var injectedOnce atomic.Bool
+		filerSrv.mu.Lock()
+		filerSrv.onCreateEntry = func(req *filer_pb.CreateEntryRequest) {
+			if injectedOnce.CompareAndSwap(false, true) {
+				// Simulate a late upload finishing while CreateEntry RPC is in flight.
+				fh.addUploadedChunk(&filer_pb.FileChunk{FileId: "1,00000002", Offset: 4, Size: 4, ModifiedTsNs: 200})
+			}
+		}
+		filerSrv.mu.Unlock()
+		if st := wfs.doFlush(fh, 0, 0); st != fuse.OK {
+			t.Fatalf("first doFlush failed: %v", st)
+		}
+		fh.entryLock.RLock()
+		stillDirty := fh.dirtyMetadata
+		fh.entryLock.RUnlock()
+		if !stillDirty {
+			t.Fatal("P1 #18 regression: doFlush cleared dirtyMetadata despite late addUploadedChunk during CreateEntry RPC")
+		}
+	})
+
+	// --- P1 #19 & P1 #20: AcquireHandle WORM race + UploadPipeline moveToSealed race ---
+	t.Run("P1_19_And_P1_20_AcquireHandleAndUploadPipelineRaceFree", func(t *testing.T) {
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":16}`))
+		})
+		wfs.option.ChunkSizeLimit = 16 // small chunk to trigger rapid moveToSealed across writers
+		fh := wfs.testOpen("/d/wormrace", &filer_pb.Entry{
+			Name:       "wormrace",
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 0},
+		})
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					h, st := wfs.AcquireHandle(fh.inode, fuse.O_ANYWRITE, 0, 0)
+					if st == fuse.OK && h != nil {
+						wfs.ReleaseHandle(h.fh)
+					}
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					var out fuse.AttrOut
+					wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh.inode}, Valid: fuse.FATTR_MODE, Mode: 0644}}, &out)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte("Z"), 64)
+			for i := 0; i < 30; i++ {
+				_, _ = wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fh.fh), Offset: uint64(i * 16), Size: uint32(len(payload))}, payload)
+				_ = wfs.doFlush(fh, 0, 0)
+			}
+			close(stop)
+		}()
+		wg.Wait()
+	})
+
+	// --- P2 #29: Mixed inline+chunked SetAttr clears Md5 and inline promotion uses fh.writeTsNs() ---
+	t.Run("P2_29_MixedInlineMd5AndWriteTsNs", func(t *testing.T) {
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":5}`))
+		})
+		futureTs := time.Now().Add(time.Hour).UnixNano()
+		origMd5 := md5.Sum([]byte("hello"))
+		fh := wfs.testOpen("/d/mixed", &filer_pb.Entry{
+			Name:       "mixed",
+			Content:    []byte("hello"),
+			Chunks:     []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 5, ModifiedTsNs: futureTs}},
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Md5: origMd5[:]},
+		})
+		var out fuse.AttrOut
+		// 29a: Extend within maxInlineExtendBytes on mixed inline+chunked file MUST clear stale Md5.
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh.inode}, Valid: fuse.FATTR_SIZE, Size: 10}}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(10) failed: %v", st)
+		}
+		if len(fh.GetEntry().GetEntry().Attributes.Md5) != 0 {
+			t.Fatalf("P2 #29a regression: mixed inline+chunked SetAttr kept stale Md5 %x", fh.GetEntry().GetEntry().Attributes.Md5)
+		}
+		// 29b: Extend past maxInlineExtendBytes promotes inline content with ModifiedTsNs > futureTs!
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh.inode}, Valid: fuse.FATTR_SIZE, Size: maxInlineExtendBytes + 1024}}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(extend) failed: %v", st)
+		}
+		chunks := fh.GetEntry().GetEntry().GetChunks()
+		if len(chunks) < 2 || chunks[len(chunks)-1].ModifiedTsNs <= futureTs {
+			t.Fatalf("P2 #29b regression: promoted inline chunk ModifiedTsNs=%d not > existing future chunk ts=%d", chunks[len(chunks)-1].ModifiedTsNs, futureTs)
+		}
 	})
 }

@@ -8,10 +8,22 @@ import (
 
 func (wfs *WFS) AcquireHandle(inode uint64, flags, uid, gid uint32) (fileHandle *FileHandle, status fuse.Status) {
 	var entry *filer_pb.Entry
+	var fh *FileHandle
 	var path util.FullPath
-	path, _, entry, status = wfs.maybeReadEntry(inode)
+	path, fh, entry, status = wfs.maybeReadEntry(inode)
 	if status == fuse.OK {
-		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry); wormEnforced && flags&fuse.O_ANYWRITE != 0 {
+		var wormEnforced bool
+		if fh != nil {
+			fh.entryLock.RLock()
+			le := fh.GetEntry()
+			le.RLock()
+			wormEnforced, _ = wfs.wormEnforcedForEntry(path, le.Entry)
+			le.RUnlock()
+			fh.entryLock.RUnlock()
+		} else {
+			wormEnforced, _ = wfs.wormEnforcedForEntry(path, entry)
+		}
+		if wormEnforced && flags&fuse.O_ANYWRITE != 0 {
 			return nil, fuse.EPERM
 		}
 		// need to AcquireFileHandle again to ensure correct handle counter

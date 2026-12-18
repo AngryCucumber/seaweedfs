@@ -503,6 +503,139 @@ expect "Combo P2 #9: 无 /proc 的 massdb_oss_is_ours 正确处理 5 类参数�
 out_nl=$(ARCH=$'arm64\nbogus' bash "$ROOT/package/build/massdb-package.sh" 2>&1); r_nl=$?
 expect "Combo P3 #10: massdb-package.sh 校验全部换行 ARCH 并拒绝 bogus" '[ "$r_nl" = 1 ] && grep -q "不支持的 ARCH: bogus" <<<"$out_nl"'
 
+# ---- 10d. 第 3 轮根治回归：内核 flock/lockf 并发互斥、非整数宽限期、恶意 PID、argv 边界、CR ARCH & 短横线 TRUST ----
+# 1. P0 #7: 4 进程高并发抢陈旧锁（OSS + Cassandra）每轮严格仅 1 胜出，且持锁者被 SIGKILL 后 0 死锁恢复
+kernel_lock_ok=1
+(
+	ROLE=master
+	REQUIRED_DIRS="mdir"
+	# shellcheck source=../bin/massdb-oss-role.sh
+	source "$ROOT/package/bin/massdb-oss-role.sh"
+	LOCK_DIR=$T/kernel-lock/.master.lock
+	mkdir -p "$T/kernel-lock"
+	for round in 1 2 3 4 5; do
+		rm -rf "$LOCK_DIR"
+		mkdir -p "$LOCK_DIR"
+		if [ $((round % 2)) -eq 0 ]; then
+			echo "999999" >"$LOCK_DIR/pid"
+		fi
+		pids=()
+		for w in 1 2 3 4; do
+			(
+				LOCK_EMPTY_GRACE_SECONDS=1 massdb_oss_lock >/dev/null 2>&1 || exit 1
+				sleep 0.25
+				massdb_oss_unlock
+				exit 0
+			) &
+			pids+=($!)
+		done
+		wins=0
+		for p in "${pids[@]}"; do
+			if wait "$p"; then wins=$((wins + 1)); fi
+		done
+		[ "$wins" -eq 1 ] || exit 1
+	done
+	# 模拟持锁者被 SIGKILL 留下空锁目录，后续进程必须立即自愈成功
+	rm -rf "$LOCK_DIR"
+	(
+		massdb_oss_write_dir_pid() { sleep 5; }
+		LOCK_EMPTY_GRACE_SECONDS=1 massdb_oss_lock >/dev/null 2>&1
+	) &
+	victim=$!
+	sleep 0.15
+	kill -9 "$victim" 2>/dev/null || true
+	wait "$victim" 2>/dev/null || true
+	LOCK_EMPTY_GRACE_SECONDS=1 massdb_oss_lock >/dev/null 2>&1 || exit 1
+	massdb_oss_unlock
+) || kernel_lock_ok=0
+expect "RootFix P0 #7: 内核 flock/lockf 串行化 4 进程并发抢陈旧/空锁（严格单胜出且 SIGKILL 自动恢复）" '[ "$kernel_lock_ok" = 1 ]'
+
+# 2. P1 #22 & P2 #32: 非整数 LOCK_EMPTY_GRACE_SECONDS 不破坏活锁；多 PID/非法 PID 不伪造存活
+grace_pid_ok=1
+(
+	ROLE=master
+	REQUIRED_DIRS="mdir"
+	# shellcheck source=../bin/massdb-oss-role.sh
+	source "$ROOT/package/bin/massdb-oss-role.sh"
+	LOCK_DIR=$T/grace-lock/.master.lock
+	mkdir -p "$T/grace-lock"
+	rm -rf "$LOCK_DIR"
+	mkdir -p "$LOCK_DIR"
+	echo "$$" >"$LOCK_DIR/pid"
+	for bad_g in "0.5" "2s" "abc" "-1" "0" "08"; do
+		if LOCK_EMPTY_GRACE_SECONDS="$bad_g" massdb_oss_lock >/dev/null 2>&1; then
+			exit 1
+		fi
+		[ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ] || exit 1
+	done
+	# P2 #32: 非法多 PID / 0 / 负数绝不能被 massdb_oss_alive 判定为存活
+	for bad_pid in "" "0" "00" "-1" "1 2" "1,2" "abc"; do
+		if massdb_oss_alive "$bad_pid"; then exit 1; fi
+	done
+	printf '1 %s\n' "$$" >"$LOCK_DIR/pid"
+	LOCK_EMPTY_GRACE_SECONDS=1 massdb_oss_lock >/dev/null 2>&1 || exit 1
+	massdb_oss_unlock
+
+	CASSANDRA_HOME=$T/cass-grace
+	mkdir -p "$CASSANDRA_HOME/bin"
+	# shellcheck source=../meta/cassandra/bin/massdb-cassandra-common.sh
+	source "$ROOT/package/meta/cassandra/bin/massdb-cassandra-common.sh"
+	for bad_pid in "" "0" "-1" "1 2" "abc"; do
+		if cass_alive "$bad_pid"; then exit 1; fi
+	done
+	mkdir -p "$CASSANDRA_HOME/bin/.cassandra.lock"
+	echo "$$" >"$CASSANDRA_HOME/bin/.cassandra.lock/pid"
+	if LOCK_EMPTY_GRACE_SECONDS="0.5" cass_lock >/dev/null 2>&1; then exit 1; fi
+	[ "$(cat "$CASSANDRA_HOME/bin/.cassandra.lock/pid" 2>/dev/null)" = "$$" ] || exit 1
+) || grace_pid_ok=0
+expect "RootFix P1 #22 & P2 #32: 非法宽限期不破坏活锁且非法 PID 无法伪造存活（OSS + Cassandra）" '[ "$grace_pid_ok" = 1 ]'
+
+# 3. P1 #24: massdb_oss_is_ours 覆盖 /bin/oss 多重前缀、裸值全局参数含空格、-v=2、-- 终止符与末尾角色
+argv_rootfix_ok=1
+(
+	ROLE=master
+	REQUIRED_DIRS="mdir"
+	# shellcheck source=../bin/massdb-oss-role.sh
+	source "$ROOT/package/bin/massdb-oss-role.sh"
+	mkdir -p "$T/my master"
+	check_role_case() {
+		local role=$1 fake_comm=$2 fake_args=$3 want=$4
+		ROLE=$role
+		ps() {
+			case "$*" in
+			*"-o comm="*) printf '%s\n' "$fake_comm" ;;
+			*"-o args="*) printf '%s\n' "$fake_args" ;;
+			*) command ps "$@" ;;
+			esac
+		}
+		if massdb_oss_is_ours 9999999; then
+			[ "$want" = 0 ] || return 1
+		else
+			[ "$want" = 1 ] || return 1
+		fi
+	}
+	check_role_case master "oss" "/tmp/bin/oss dir/bin/oss volume -dir=/data" 1 || exit 1
+	check_role_case volume "oss" "/tmp/bin/oss dir/bin/oss volume -dir=/data" 0 || exit 1
+	check_role_case master "/usr/local/bin/oss" "/usr/local/bin/oss -logdir /tmp/my master volume -dir=/data" 1 || exit 1
+	check_role_case volume "/usr/local/bin/oss" "/usr/local/bin/oss -logdir /tmp/my master volume -dir=/data" 0 || exit 1
+	check_role_case master "/usr/local/bin/oss" "/usr/local/bin/oss -logdir=/tmp/my master -v=2 volume -dir=/data" 1 || exit 1
+	check_role_case volume "/usr/local/bin/oss" "/usr/local/bin/oss -logdir=/tmp/my master -v=2 volume -dir=/data" 0 || exit 1
+	check_role_case master "/usr/local/bin/oss" "/usr/local/bin/oss -config_dir=$T/my master volume" 1 || exit 1
+	check_role_case volume "/usr/local/bin/oss" "/usr/local/bin/oss -config_dir=$T/my master volume" 0 || exit 1
+	check_role_case master "/usr/local/bin/oss" "/usr/local/bin/oss -logdir=/tmp/a -- master" 0 || exit 1
+	check_role_case master "/usr/local/bin/oss" "/usr/local/bin/oss -- -flag master" 1 || exit 1
+) || argv_rootfix_ok=0
+expect "RootFix P1 #24: massdb_oss_is_ours 精确处理多重 /bin/oss、裸值空格路径、-v=2、-- 终止符与末尾角色" '[ "$argv_rootfix_ok" = 1 ]'
+
+# 4. P3 #37: massdb-package.sh 支持 CRLF ARCH 且 TRUST 以短横线开头不触发 dirname/basename 参数解析错误
+out_cr=$(ARCH=$'arm64\r' bash "$ROOT/package/build/massdb-package.sh" 2>&1)
+dash_trust_dir=$T/dash-trust
+mkdir -p "$dash_trust_dir"
+printf '{}' >"$dash_trust_dir/-trust.json"
+out_dash=$(cd "$dash_trust_dir" && ARCH=arm64 TRUST="-trust.json" bash "$ROOT/package/build/massdb-package.sh" 2>&1)
+expect "RootFix P3 #37: massdb-package.sh 接受含 \\r 的 ARCH 且 TRUST=-trust.json 不报 dirname/basename 选项错" \
+	'! grep -q "不支持的 ARCH" <<<"$out_cr" && ! grep -q "illegal option\|invalid option" <<<"$out_dash"'
+
 # ---- 11. 真实 weed：toml 从角色 conf 目录读取，SIGTERM 停止 ----
 # weed 读到语法错误的 toml 会 Fatal 退出并报出文件路径，以此确认读的是哪个目录。
 if [ -n "${REAL_WEED:-}" ]; then

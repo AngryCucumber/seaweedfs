@@ -38,6 +38,7 @@ func (up *UploadPipeline) UnlockForRead(startOffset, stopOffset int64) {
 			}
 		}
 	}
+	up.readerCountCond.Broadcast()
 }
 
 func (up *UploadPipeline) IsLocked(logicChunkIndex LogicChunkIndex) bool {

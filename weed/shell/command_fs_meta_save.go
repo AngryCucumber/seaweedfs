@@ -76,7 +76,10 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	// clobbers an existing -o backup. Symlinks are resolved to their target so
 	// the symlink itself is preserved; non-regular targets (e.g. /dev/null or
 	// FIFOs) are opened directly without temp files or rename.
-	targetPath, useTemp := resolveMetaSaveTarget(fileName)
+	targetPath, useTemp, resolveErr := resolveMetaSaveTarget(fileName)
+	if resolveErr != nil {
+		return fmt.Errorf("failed to resolve output %s: %w", fileName, resolveErr)
+	}
 	var dst *os.File
 	var tmpFileName string
 	var openErr error
@@ -111,6 +114,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	// faithfully, so the dump is discarded.
 	var hiddenOnce sync.Once
 	var hiddenErr error
+	var writeErr error
 
 	err = doTraverseBfsAndSaving(commandEnv, writer, path, *verbose, func(entry *filer_pb.FullEntry, outputChan chan interface{}) (err error) {
 		if entry.Entry.ContentHidden {
@@ -137,15 +141,27 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	}, func(outputChan chan interface{}) {
 		sizeBuf := make([]byte, 4)
 		for item := range outputChan {
+			if writeErr != nil {
+				// Keep draining outputChan so the BFS producer never deadlocks.
+				continue
+			}
 			b := item.([]byte)
 			util.Uint32toBytes(sizeBuf, uint32(len(b)))
-			dst.Write(sizeBuf)
-			dst.Write(b)
+			if _, werr := dst.Write(sizeBuf); werr != nil {
+				writeErr = werr
+				continue
+			}
+			if _, werr := dst.Write(b); werr != nil {
+				writeErr = werr
+			}
 		}
 	})
 
 	if err == nil && hiddenErr != nil {
 		err = hiddenErr
+	}
+	if err == nil && writeErr != nil {
+		err = writeErr
 	}
 	if err == nil {
 		if closeErr := dst.Close(); closeErr != nil {
@@ -169,28 +185,8 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 
 }
 
-func resolveMetaSaveTarget(fileName string) (targetPath string, useTemp bool) {
-	if lfi, lerr := os.Lstat(fileName); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
-		if realPath, evalErr := filepath.EvalSymlinks(fileName); evalErr == nil {
-			if fi, statErr := os.Stat(realPath); statErr == nil && !fi.Mode().IsRegular() {
-				return realPath, false
-			}
-			return realPath, true
-		}
-		// Dangling symlink: resolve its link target so atomic rename creates the
-		// target file while preserving the symlink itself.
-		if linkDst, rerr := os.Readlink(fileName); rerr == nil {
-			if !filepath.IsAbs(linkDst) {
-				linkDst = filepath.Join(filepath.Dir(fileName), linkDst)
-			}
-			return filepath.Clean(linkDst), true
-		}
-		return fileName, false
-	}
-	if fi, statErr := os.Stat(fileName); statErr == nil && !fi.Mode().IsRegular() {
-		return fileName, false
-	}
-	return fileName, true
+func resolveMetaSaveTarget(fileName string) (targetPath string, useTemp bool, err error) {
+	return util.ResolveOutputTarget(fileName)
 }
 
 func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, genFn func(entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{})) error {

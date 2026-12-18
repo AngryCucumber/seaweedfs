@@ -151,6 +151,24 @@ func (up *UploadPipeline) FlushAll() {
 	up.waitForCurrentWritersToComplete()
 }
 
+// Truncate drains any in-flight background uploaders and discards or trims
+// writable dirty pages at or beyond size without issuing network uploads.
+func (up *UploadPipeline) Truncate(size int64) {
+	up.waitForCurrentWritersToComplete()
+
+	up.chunksLock.Lock()
+	defer up.chunksLock.Unlock()
+	for lci, mc := range up.writableChunks {
+		base := int64(lci) * up.ChunkSize
+		if base >= size {
+			mc.FreeResource()
+			delete(up.writableChunks, lci)
+		} else if base+up.ChunkSize > size {
+			mc.Truncate(size)
+		}
+	}
+}
+
 func (up *UploadPipeline) flushChunks() {
 	up.chunksLock.Lock()
 	defer up.chunksLock.Unlock()
@@ -167,8 +185,8 @@ func (up *UploadPipeline) maybeMoveToSealed(memChunk PageChunk, logicChunkIndex 
 }
 
 func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex LogicChunkIndex) {
-	atomic.AddInt32(&up.uploaderCount, 1)
-	glog.V(4).Infof("%s uploaderCount %d ++> %d", up.filepath, up.uploaderCount-1, up.uploaderCount)
+	cnt := atomic.AddInt32(&up.uploaderCount, 1)
+	glog.V(4).Infof("%s uploaderCount %d ++> %d", up.filepath, cnt-1, cnt)
 
 	if oldMemChunk, found := up.sealedChunks[logicChunkIndex]; found {
 		oldMemChunk.FreeReference(fmt.Sprintf("%s replace chunk %d", up.filepath, logicChunkIndex))
@@ -186,37 +204,39 @@ func (up *UploadPipeline) moveToSealed(memChunk PageChunk, logicChunkIndex Logic
 		// first add to the file chunks
 		sealedChunk.chunk.SaveContent(up.saveToStorageFn)
 
-		// notify waiting process
-		atomic.AddInt32(&up.uploaderCount, -1)
-		glog.V(4).Infof("%s uploaderCount %d --> %d", up.filepath, up.uploaderCount+1, up.uploaderCount)
-		// Lock and Unlock are not required,
-		// but it may signal multiple times during one wakeup,
-		// and the waiting goroutine may miss some of them!
-		up.uploaderCountCond.L.Lock()
-		up.uploaderCountCond.Broadcast()
-		up.uploaderCountCond.L.Unlock()
-
-		// wait for readers
+		// wait for readers and release the sealed chunk BEFORE signaling
+		// uploaderCount completion so Shutdown() can safely free swapFile.
 		up.chunksLock.Lock()
-		defer up.chunksLock.Unlock()
 		for up.IsLocked(logicChunkIndex) {
 			up.readerCountCond.Wait()
 		}
-
-		// then remove from sealed chunks
 		delete(up.sealedChunks, logicChunkIndex)
 		sealedChunk.FreeReference(fmt.Sprintf("%s finished uploading chunk %d", up.filepath, logicChunkIndex))
+		up.chunksLock.Unlock()
 
+		// notify waiting process
+		doneCnt := atomic.AddInt32(&up.uploaderCount, -1)
+		glog.V(4).Infof("%s uploaderCount %d --> %d", up.filepath, doneCnt+1, doneCnt)
+		up.uploaderCountCond.L.Lock()
+		up.uploaderCountCond.Broadcast()
+		up.uploaderCountCond.L.Unlock()
 	})
 	up.chunksLock.Lock()
 }
 
 func (up *UploadPipeline) Shutdown() {
-	up.swapFile.FreeResource()
+	up.waitForCurrentWritersToComplete()
 
 	up.chunksLock.Lock()
-	defer up.chunksLock.Unlock()
+	for logicChunkIndex, mc := range up.writableChunks {
+		mc.FreeResource()
+		delete(up.writableChunks, logicChunkIndex)
+	}
 	for logicChunkIndex, sealedChunk := range up.sealedChunks {
 		sealedChunk.FreeReference(fmt.Sprintf("%s uploadpipeline shutdown chunk %d", up.filepath, logicChunkIndex))
+		delete(up.sealedChunks, logicChunkIndex)
 	}
+	up.chunksLock.Unlock()
+
+	up.swapFile.FreeResource()
 }

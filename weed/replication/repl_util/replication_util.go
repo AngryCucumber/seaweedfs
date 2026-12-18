@@ -90,7 +90,7 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 			return err
 		}
 
-		var writeErr, deniedErr error
+		var writeErr, deniedErr, retryableErr error
 		var shouldRetry, emitted bool
 
 		for _, fileUrl := range fileUrls {
@@ -104,6 +104,9 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 				glog.V(1).Infof("read from %s: %v", fileUrl, err)
 				if errors.Is(err, util_http.ErrLicenseDenied) {
 					deniedErr = err
+				}
+				if shouldRetry && retryableErr == nil {
+					retryableErr = err
 				}
 				if emitted {
 					// Bytes from this replica were already written downstream;
@@ -120,11 +123,13 @@ func CopyFromChunkViews(chunkViews *filer.IntervalList[*filer.ChunkView], filerS
 				break
 			}
 		}
-		if err != nil && deniedErr != nil {
-			return deniedErr
-		}
-		if shouldRetry && err != nil {
-			return err
+		if err != nil {
+			if deniedErr != nil {
+				return deniedErr
+			}
+			if retryableErr != nil {
+				return retryableErr
+			}
 		}
 		if writeErr != nil {
 			return writeErr

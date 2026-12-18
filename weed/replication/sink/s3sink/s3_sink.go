@@ -186,7 +186,7 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	} else if _, ok := entry.Extended[s3_constants.AmzUserMetaMtime]; ok {
 		doSaveMtime = false
 	}
-	if doSaveMtime {
+	if doSaveMtime && entry.Attributes != nil {
 		entry.Extended[s3_constants.AmzUserMetaMtime] = []byte(strconv.FormatInt(entry.Attributes.Mtime, 10))
 	}
 	// process tagging
@@ -205,7 +205,7 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 		Body:    reader,
 		Tagging: aws.String(tags),
 	}
-	if len(entry.Attributes.Md5) > 0 {
+	if entry.Attributes != nil && len(entry.Attributes.Md5) > 0 {
 		uploadInput.ContentMD5 = aws.String(base64.StdEncoding.EncodeToString([]byte(entry.Attributes.Md5)))
 	}
 	_, err = uploader.Upload(&uploadInput)

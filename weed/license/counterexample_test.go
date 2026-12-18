@@ -1548,3 +1548,178 @@ func TestComboRegression_PushPendingDurabilityApplyLedgerTermNilRaft(t *testing.
 		}
 	}
 }
+
+// TestRootFix_LicenseInvariants covers all 4 Step 1 root-cause invariants:
+//   - P0 #4: Empty-cert leader with old RepairSeq=99 must never poison fresh or lower-kept followers
+//   - P1 #9: DisconnectNode during reconcileLocked's m.commit() RPC window never leaks Online=true
+//   - P1 #11: Post-writeFile aborts immediately rollback disk so immediate restart never resurrects aborted state
+//   - P2 #26: replicateLedger under ENOSPC never pushes unpersisted ledger or clears ledgerPending
+func TestRootFix_LicenseInvariants(t *testing.T) {
+	// 1. P0 #4: Empty-cert leader (RepairSeq=99) syncing to fresh empty-disk follower m3.
+	t.Run("EmptyCertLeaderNeverPoisonsFreshFollowerRepairSeq", func(t *testing.T) {
+		c, baseNow, newKey, newKid := comboSetupMigratedCluster(t, false, "m1", "m2", "m3")
+		// Give m1 high old RepairSeq=99 (unmigrated kept cert) and reset m3 to brand-new empty disk.
+		c.m("m1").mu.Lock()
+		c.m("m1").clock.RepairSeq = 99
+		c.m("m1").mu.Unlock()
+		c.dirs["m3"] = t.TempDir()
+		if _, err := InitState(c.dirs["m3"], testDeployment); err != nil {
+			t.Fatal(err)
+		}
+		c.start("m3", nil)
+
+		c.mu.Lock()
+		c.leader, c.term = "m1", 1
+		c.mu.Unlock()
+		if _, err := c.m("m3").ApplySync(LeaderInfo{Address: "m1", Term: 1}, c.m("m1").State()); err != nil {
+			t.Fatal(err)
+		}
+		if rseq := c.m("m3").State().Clock.RepairSeq; rseq != 0 {
+			t.Fatalf("P0 #4 regression: fresh follower m3 poisoned with RepairSeq=%d (want 0)", rseq)
+		}
+		// Now import new-trust seq=1, trigger CLOCK_SUSPECT, and verify seq=2 repairs m3!
+		c.elect("m1")
+		if _, err := c.m("m1").Import(comboNewTrustCert(newKey, newKid, 1, baseNow-20, baseNow-20)); err != nil {
+			t.Fatal(err)
+		}
+		c.now.Store(baseNow + 86400)
+		c.m("m3").refreshClock(c.now.Load())
+		c.now.Store(baseNow + 10)
+		c.m("m3").refreshClock(c.now.Load())
+		if _, err := c.m("m1").Import(comboNewTrustCert(newKey, newKid, 2, baseNow, baseNow)); err != nil {
+			t.Fatal(err)
+		}
+		if st := c.m("m3").Status(); st.Status != ReasonValid || st.RepairSeq != 2 {
+			t.Fatalf("P0 #4 regression: m3 failed to repair with seq=2: status=%s rseq=%d", st.Status, st.RepairSeq)
+		}
+	})
+
+	// 2. P1 #9: DisconnectNode during reconcileLocked's m.commit() RPC window must mark node offline.
+	t.Run("DisconnectDuringReconcileCommitWindowDoesNotLeakOnline", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 1, 2))); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.m("m1").AdmitNode(NodeVolumeServer, "v1:8080", "i1"); err != nil {
+			t.Fatal(err)
+		}
+		// Force a new term reconcile on m1; fire DisconnectNode DURING m.commit() (onSync)!
+		var fired atomic.Bool
+		c.onSync = func(peer string) {
+			if fired.CompareAndSwap(false, true) {
+				c.m("m1").DisconnectNode(NodeVolumeServer, "v1:8080")
+			}
+		}
+		defer func() { c.onSync = nil }()
+		c.elect("m1")
+
+		for _, e := range c.m("m1").Ledger().Entries {
+			if e.Address == "v1:8080" && e.Online {
+				t.Fatalf("P1 #9 regression: v1:8080 stayed permanently Online=true after DisconnectNode during reconcile commit")
+			}
+		}
+		if err := c.m("m1").ReleaseNode("v1:8080"); err != nil {
+			t.Fatalf("P1 #9 regression: ReleaseNode failed: %v", err)
+		}
+		if err := c.m("m1").AdmitNode(NodeVolumeServer, "v2:8080", "i2"); err != nil {
+			t.Fatalf("P1 #9 regression: AdmitNode(v2) at quota 1 failed: %v", err)
+		}
+	})
+
+	// 3. P1 #11: Post-writeFile aborts immediately rollback disk so immediate restart never resurrects aborted state.
+	t.Run("PostWriteFileAbortsRollbackDiskImmediately", func(t *testing.T) {
+		// Import abort -> immediate restart WITHOUT any follow-up sync!
+		c := newFakeCluster(t, "m1", "m2")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		origWrite := writeState
+		var fired atomic.Bool
+		writeState = func(p string, s *stateFile) error {
+			err := origWrite(p, s)
+			if fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				c.leader, c.term = "m2", 2
+				c.mu.Unlock()
+			}
+			return err
+		}
+		_, err := c.m("m1").Import(certRaw(t, 2, withLimits(3, 10, 2)))
+		writeState = origWrite
+		wantCode(t, err, CodeNotLeader)
+		// Restart m1 IMMEDIATELY without calling ApplySync!
+		c.start("m1", nil)
+		if got := newestSeq(c.m("m1")); got != 1 {
+			t.Fatalf("P1 #11 regression (Import): immediate restart resurrected aborted seq=%d (want 1)", got)
+		}
+
+		// ApplyLedgerSync abort -> immediate restart WITHOUT any follow-up sync!
+		c2 := newFakeCluster(t, "m1", "m2", "m3")
+		c2.startAll()
+		c2.elect("m1")
+		if _, err := c2.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		baseSnap := c2.m("m2").Ledger()
+		fired.Store(false)
+		writeState = func(p string, s *stateFile) error {
+			err := origWrite(p, s)
+			if fired.CompareAndSwap(false, true) {
+				c2.mu.Lock()
+				c2.leader, c2.term = "m3", 2
+				c2.mu.Unlock()
+			}
+			return err
+		}
+		err = c2.m("m2").ApplyLedgerSync(LeaderInfo{Address: "m1", Term: 1}, LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: 1, Revision: 99},
+			Entries:       []LedgerEntry{{Address: "ghost:8080", Type: NodeVolumeServer, LastSeen: c2.now.Load(), Online: true}},
+		})
+		writeState = origWrite
+		wantCode(t, err, CodeNotLeader)
+		c2.start("m2", nil)
+		if got := c2.m("m2").Ledger(); got.LedgerVersion != baseSnap.LedgerVersion || len(got.Entries) != 0 {
+			t.Fatalf("P1 #11 regression (ApplyLedgerSync): immediate restart resurrected %+v (want %+v)", got, baseSnap)
+		}
+	})
+
+	// 4. P2 #26: replicateLedger under ENOSPC must NOT push unpersisted ledger or clear ledgerPending.
+	t.Run("ReplicateLedgerENOSPCAbortsPush", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		term := c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.m("m1").AdmitNode(NodeVolumeServer, "v1:8080", "i1"); err != nil {
+			t.Fatal(err)
+		}
+		origWrite := writeState
+		writeState = func(string, *stateFile) error { return errors.New("ENOSPC") }
+		defer func() { writeState = origWrite }()
+
+		c.m("m1").mu.Lock()
+		c.m("m1").lastLedgerSend = time.Time{}
+		diskVer := c.m("m1").diskLedgerVer
+		c.m("m1").mu.Unlock()
+		c.m("m1").replicateLedger(term)
+		waitFor(t, "replicateLedger exits", func() bool {
+			c.m("m1").mu.Lock()
+			defer c.m("m1").mu.Unlock()
+			return !c.m("m1").ledgerSending
+		})
+		if m2Ver := c.m("m2").Ledger().LedgerVersion; diskVer.Less(m2Ver) {
+			t.Fatalf("P2 #26 regression: replicateLedger pushed unpersisted ledger %+v > disk %+v under ENOSPC", m2Ver, diskVer)
+		}
+		c.m("m1").mu.Lock()
+		pending, dirty := c.m("m1").ledgerPending, c.m("m1").ledgerDirty
+		c.m("m1").mu.Unlock()
+		if !pending || !dirty {
+			t.Fatalf("P2 #26 regression: replicateLedger cleared ledgerPending=%v ledgerDirty=%v under ENOSPC", pending, dirty)
+		}
+	})
+}

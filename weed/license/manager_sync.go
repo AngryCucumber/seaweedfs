@@ -176,12 +176,10 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 	}
 
 	// Re-verify leadership/term before committing to memory. If we stepped down
-	// after writing sf, invalidate diskRev so isDurableLocked() reports false
-	// and subsequent follower syncs rewrite disk to match memory.
+	// after writing sf, immediately rewrite state.json from committed memory
+	// while persistMu is still held so restarts never resurrect aborted state.
 	if !m.raft.IsLeader() || m.raft.Term() != term {
-		m.mu.Lock()
-		m.diskRev = 0
-		m.mu.Unlock()
+		m.rollbackDiskWithPersistHeld()
 		m.persistMu.Unlock()
 		return errorf(CodeNotLeader, "lost leadership before committing reconcile for term %d", term)
 	}
@@ -536,7 +534,14 @@ func (m *Manager) replicateLedger(term uint64) {
 	m.ledgerSending, m.lastLedgerSend = true, m.timeNow()
 	m.mu.Unlock()
 	go func() {
-		m.persistOrLog()
+		if err := m.persist(); err != nil {
+			glog.Errorf("license: write %s: %v", m.stateFile, err)
+			m.mu.Lock()
+			m.ledgerSending = false
+			m.ledgerDirty = true
+			m.mu.Unlock()
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), ledgerSyncTimeout)
 		defer cancel()
 		_, failed, ok := m.commit(ctx, term, 0, nil, &led)
@@ -630,10 +635,11 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	if in.Newest == rawOf(m.certs.Newest) && in.Prev == rawOf(m.certs.Prev) &&
 		(in.ClusterID == m.clusterID || (in.ClusterID == "" && in.Newest == "")) &&
 		(len(in.InternalReadKey) != InternalKeySize || bytes.Equal(m.key, in.InternalReadKey)) {
-		clock := m.clock
-		if m.certs.Newest == nil || in.Clock.RepairSeq <= m.certs.Newest.Claims.Sequence {
-			clock = m.clock.MergeWithCerts(in.Clock, m.certs, now)
+		inClock := in.Clock
+		if m.certs.Newest == nil || inClock.RepairSeq > m.certs.Newest.Claims.Sequence {
+			inClock.RepairSeq = 0
 		}
+		clock := m.clock.MergeWithCerts(inClock, m.certs, now)
 		if clock.RepairSeq == m.clock.RepairSeq && m.isDurableLocked() {
 			m.clock = clock
 			if from.Term > m.lastSyncTerm {
@@ -713,14 +719,14 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	if clearKept {
 		baseClock.RepairSeq = 0
 	}
-	nextClock := baseClock
-	// Only merge in.Clock when neither side holds a verified cert, OR the leader
-	// presents a verified cert at or above in.Clock.RepairSeq (preventing an
-	// unmigrated empty-cert leader with old m.kept RepairSeq from poisoning a
-	// migrated follower).
-	if nextCerts.Newest == nil || (incoming.Newest != nil && in.Clock.RepairSeq <= incoming.Newest.Claims.Sequence) {
-		nextClock = baseClock.MergeWithCerts(in.Clock, nextCerts, now)
+	// Never accept RepairSeq from a sender without a verified certificate at or
+	// above in.Clock.RepairSeq; otherwise an unmigrated empty-cert leader with
+	// old m.kept RepairSeq would poison fresh or lower-seq followers.
+	inClock := in.Clock
+	if incoming.Newest == nil || inClock.RepairSeq > incoming.Newest.Claims.Sequence {
+		inClock.RepairSeq = 0
 	}
+	nextClock := baseClock.MergeWithCerts(inClock, nextCerts, now)
 	if clearKept && nextClock.RepairSeq == 0 && nextCerts.Newest != nil {
 		nextClock = nextClock.RepairOnImport(nextCerts.Newest, now)
 	}
@@ -746,19 +752,17 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 
 	if err := m.checkSender(from); err != nil {
 		if needWrite {
-			m.mu.Lock()
-			m.diskRev = 0
-			m.mu.Unlock()
+			m.rollbackDiskWithPersistHeld()
 		}
 		return State{}, err
 	}
 	m.mu.Lock()
 	if from.Term < m.lastSyncTerm {
 		last := m.lastSyncTerm
-		if needWrite {
-			m.diskRev = 0
-		}
 		m.mu.Unlock()
+		if needWrite {
+			m.rollbackDiskWithPersistHeld()
+		}
 		return State{}, errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
 	}
 	if from.Term > m.lastSyncTerm {
@@ -810,16 +814,14 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 			return err
 		}
 		if err := m.checkSender(from); err != nil {
-			m.mu.Lock()
-			m.diskRev = 0
-			m.mu.Unlock()
+			m.rollbackDiskWithPersistHeld()
 			return err
 		}
 		m.mu.Lock()
 		if from.Term < m.lastSyncTerm {
 			last := m.lastSyncTerm
-			m.diskRev = 0
 			m.mu.Unlock()
+			m.rollbackDiskWithPersistHeld()
 			return errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
 		}
 		if from.Term > m.lastSyncTerm {

@@ -541,4 +541,16 @@ func TestComboRegression_CopyFromChunkViewsEncCorruptAndLocalSinkNilAttrs(t *tes
 	if err := ls2.CreateEntry(nilTarget, &filer_pb.Entry{Name: "nilattrs.bin", Content: []byte("ok")}, nil); err != nil {
 		t.Fatalf("P2 #8 regression: LocalSink.CreateEntry with nil Attributes failed: %v", err)
 	}
+
+	// Root-fix P1 #21: Replica 1 retryable error (badEnc/500) + Replica 2 non-retryable error (401)
+	// must NEVER silently return nil and drop the chunk!
+	unauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer unauthSrv.Close()
+	lsMixed := &localsink.LocalSink{Dir: dir}
+	lsMixed.SetSourceFiler(startSrc([]string{strings.TrimPrefix(badSrv.URL, "http://"), strings.TrimPrefix(unauthSrv.URL, "http://")}))
+	if err := lsMixed.CreateEntry(filepath.Join(dir, "mixed-err.bin"), entry, nil); err == nil {
+		t.Fatal("P1 #21 regression: Replica 2 HTTP 401 masked Replica 1 corrupt-encrypted error and returned nil")
+	}
 }

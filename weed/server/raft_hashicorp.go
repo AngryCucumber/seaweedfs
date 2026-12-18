@@ -92,42 +92,65 @@ func (s *RaftServer) monitorLeaderLoop(updatePeers bool) {
 func (s *RaftServer) updatePeers() {
 	ctx, cancel := context.WithTimeout(context.Background(), updatePeersTimeout)
 	defer cancel()
+	s.updatePeersWithContext(ctx)
+}
+
+func (s *RaftServer) updatePeersWithContext(ctx context.Context) {
 	if err := s.license.WaitReconciled(ctx); err != nil {
 		glog.Warningf("not updating raft peers: %v", err)
 		return
 	}
-	remove := func(peer string) {
-		if err := s.license.RemoveMaster(ctx, peer, func() error {
+	cfgFuture := s.RaftHashicorp.GetConfiguration()
+	if err := cfgFuture.Error(); err != nil {
+		glog.Warningf("reading raft configuration: %v", err)
+		return
+	}
+	remove := func(peer string) error {
+		err := s.license.RemoveMaster(ctx, peer, func() error {
 			return s.RaftHashicorp.RemoveServer(raft.ServerID(peer), 0, 0).Error()
-		}); err != nil {
+		})
+		if err != nil {
 			glog.Warningf("removing raft peer %s: %v", peer, err)
 		}
+		return err
 	}
 	peerLeader := string(s.serverAddr)
-	existsPeerName := make(map[string]bool)
-	for _, server := range s.RaftHashicorp.GetConfiguration().Configuration().Servers {
-		if string(server.ID) == peerLeader {
+	existingVoters := make(map[string]bool)
+	existingNonvoters := make(map[string]bool)
+	for _, server := range cfgFuture.Configuration().Servers {
+		id := string(server.ID)
+		if id == peerLeader {
 			continue
 		}
-		existsPeerName[string(server.ID)] = true
-	}
-	// Rolling peer replacement: add new peers BEFORE removing obsolete peers
-	// so unreachable replacement peers never collapse an HA quorum. Only if
-	// adding a peer hits max_master_nodes do we remove one obsolete peer first
-	// and retry; remaining obsolete peers are removed only once all additions
-	// succeed.
-	var toRemove []string
-	for peer := range existsPeerName {
-		if _, found := s.peers[peer]; !found {
-			toRemove = append(toRemove, peer)
+		if server.Suffrage == raft.Voter {
+			existingVoters[id] = true
+		} else {
+			existingNonvoters[id] = true
 		}
 	}
-	sort.Strings(toRemove)
+	// Rolling peer replacement: add/promote new peers BEFORE removing obsolete
+	// peers so unreachable replacement peers never collapse an HA quorum.
+	// Order obsolete removals with nonvoters first so quota swaps prefer
+	// freeing nonvoter slots before touching voting members.
+	var toRemoveNonvoters, toRemoveVoters []string
+	for peer := range existingNonvoters {
+		if _, found := s.peers[peer]; !found {
+			toRemoveNonvoters = append(toRemoveNonvoters, peer)
+		}
+	}
+	for peer := range existingVoters {
+		if _, found := s.peers[peer]; !found {
+			toRemoveVoters = append(toRemoveVoters, peer)
+		}
+	}
+	sort.Strings(toRemoveNonvoters)
+	sort.Strings(toRemoveVoters)
+	toRemove := append(toRemoveNonvoters, toRemoveVoters...)
 
 	var toAdd []pb.ServerAddress
 	for _, peer := range s.peers {
 		peerName := string(peer)
-		if peerName == peerLeader || existsPeerName[peerName] {
+		if peerName == peerLeader || existingVoters[peerName] {
 			continue
 		}
 		toAdd = append(toAdd, peer)
@@ -135,7 +158,7 @@ func (s *RaftServer) updatePeers() {
 	sort.Slice(toAdd, func(i, j int) bool { return string(toAdd[i]) < string(toAdd[j]) })
 
 	_, leaderStays := s.peers[peerLeader]
-	allAdded := true
+	hadAddFailure := false
 	for _, peer := range toAdd {
 		peerName := string(peer)
 		glog.V(0).Infof("adding new peer: %s", peerName)
@@ -146,39 +169,87 @@ func (s *RaftServer) updatePeers() {
 			// healthy voter so unreachable peers never collapse an HA quorum.
 			if probeErr := s.license.ProbeMaster(ctx, peer.ToGrpcAddress()); probeErr != nil {
 				glog.Warningf("skipping unreachable replacement peer %s at master quota: %v", peerName, probeErr)
-				allAdded = false
+				hadAddFailure = true
 				continue
 			}
-			if len(toRemove) > 0 {
-				obsolete := toRemove[0]
-				toRemove = toRemove[1:]
+			// Try removing one obsolete peer (nonvoters first), skipping any
+			// peer whose removal fails (e.g. PARTIAL_COMMIT when another peer
+			// is down) without discarding it from toRemove.
+			freed := false
+			evictedVoter := false
+			for i := 0; i < len(toRemove); i++ {
+				obsolete := toRemove[i]
 				glog.V(0).Infof("removing old peer %s to free master slot for %s", obsolete, peerName)
-				remove(obsolete)
+				if rmErr := remove(obsolete); rmErr == nil {
+					if existingVoters[obsolete] {
+						evictedVoter = true
+					}
+					delete(existingVoters, obsolete)
+					delete(existingNonvoters, obsolete)
+					toRemove = append(toRemove[:i], toRemove[i+1:]...)
+					freed = true
+					break
+				}
+			}
+			if freed {
 				err = s.license.JoinMaster(ctx, peerName, peer.ToGrpcAddress(), true)
-			} else if !leaderStays && len(existsPeerName) > 0 {
-				// All remaining non-leader voters are staying and only the
-				// leader itself is obsolete at max_master_nodes. Hand off by
-				// removing the leader after committing license state to the
-				// staying voters; the newly elected leader then adds peerName.
-				glog.V(0).Infof("removing old leader peer %s to free master slot for reachable %s", peerLeader, peerName)
-				remove(peerLeader)
-				return
+				if err != nil {
+					glog.Warningf("adding raft peer %s after freeing slot: %v", peerName, err)
+					hadAddFailure = true
+					// Clean up a newly-added failed nonvoter so it does not occupy
+					// the freed slot, and stop swapping if a voter was already
+					// evicted so flapping replacements cannot collapse quorum.
+					if !existingNonvoters[peerName] {
+						_ = remove(peerName)
+					}
+					if evictedVoter {
+						break
+					}
+					continue
+				}
+			} else if len(toRemove) == 0 && !leaderStays && !hadAddFailure {
+				// All remaining non-leader peers are staying and only the
+				// leader itself is obsolete at max_master_nodes. Only hand off
+				// if at least one staying voter exists so we never create a
+				// 0-voter deadlocked cluster.
+				stayingVoters := 0
+				for v := range existingVoters {
+					if _, ok := s.peers[v]; ok {
+						stayingVoters++
+					}
+				}
+				if stayingVoters > 0 {
+					glog.V(0).Infof("removing old leader peer %s to free master slot for reachable %s", peerLeader, peerName)
+					_ = remove(peerLeader)
+					return
+				}
 			}
 		}
 		if err != nil {
 			glog.Warningf("adding raft peer %s: %v", peerName, err)
-			allAdded = false
+			hadAddFailure = true
+			continue
 		}
+		delete(existingNonvoters, peerName)
+		existingVoters[peerName] = true
 	}
-	if allAdded {
+	if !hadAddFailure {
 		for _, peer := range toRemove {
 			glog.V(0).Infof("removing old peer: %s", peer)
-			remove(peer)
+			_ = remove(peer)
 		}
 	}
-	if allAdded && !leaderStays {
-		glog.V(0).Infof("removing old leader peer: %s", peerLeader)
-		remove(peerLeader)
+	if !hadAddFailure && !leaderStays {
+		stayingVoters := 0
+		for v := range existingVoters {
+			if _, ok := s.peers[v]; ok {
+				stayingVoters++
+			}
+		}
+		if stayingVoters > 0 {
+			glog.V(0).Infof("removing old leader peer: %s", peerLeader)
+			_ = remove(peerLeader)
+		}
 	}
 }
 

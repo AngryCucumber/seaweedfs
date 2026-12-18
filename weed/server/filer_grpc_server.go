@@ -153,30 +153,8 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		if err := fs.licenseMergeHiddenContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, req.Entry); err != nil {
 			return nil, err
 		}
-	} else if (!req.OExcl || len(req.Entry.HardLinkId) > 0) && len(req.Entry.Content) == 0 && len(req.Entry.GetChunks()) == 0 && filer.FileSize(req.Entry) > 0 {
-		// Older clients (such as earlier weed mount doFlush or hard-link creation)
-		// drop content_hidden and write entries via CreateEntry. Preserve stored
-		// inline bytes (including shared hard-link blobs) consistently with
-		// UpdateEntry without resurrecting valid-license sparse overwrites (plan 8.24 N4).
-		allowRead := fs.licenseAllowRead()
-		var existing *filer.Entry
-		var fromHardLink bool
-		if !req.OExcl {
-			if found, findErr := fs.filer.FindEntry(ctx, util.NewFullPath(req.Directory, req.Entry.Name)); findErr == nil {
-				existing = found
-			}
-		}
-		if existing == nil && len(req.Entry.HardLinkId) > 0 {
-			if found, hlErr := fs.hardLinkEntry(ctx, req.Entry.HardLinkId); hlErr == nil && found != nil {
-				existing = found
-				fromHardLink = true
-			}
-		}
-		// Creating a new hard link referencing an existing shared hard-link
-		// blob is never a sparse zero overwrite of the file's bytes.
-		if existing != nil && licenseKeepsStoredContentWithMode(existing, req.Entry, allowRead && !fromHardLink) {
-			req.Entry.Content = existing.Content
-		}
+	} else {
+		fs.licensePreserveLegacyContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, !req.OExcl, req.Entry)
 	}
 
 	chunks, garbage, err2 := fs.cleanupChunks(util.Join(req.Directory, req.Entry.Name), nil, req.Entry)
@@ -218,8 +196,8 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		if err := fs.licenseMergeHiddenContent(ctx, util.FullPath(fullpath), entry, req.Entry); err != nil {
 			return nil, err
 		}
-	} else if licenseKeepsStoredContentWithMode(entry, req.Entry, fs.licenseAllowRead()) {
-		req.Entry.Content = entry.Content
+	} else {
+		fs.licensePreserveLegacyContent(ctx, util.FullPath(fullpath), entry, false, req.Entry)
 	}
 
 	chunks, garbage, err2 := fs.cleanupChunks(fullpath, entry, req.Entry)

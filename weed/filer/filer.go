@@ -311,7 +311,9 @@ func checkBootstrapLogCoverage(ctx context.Context, client filer_pb.SeaweedFiler
 		fileNames, err := listNames(SystemLogDir+"/"+d.name, false)
 		if err != nil {
 			if status.Code(err) == codes.NotFound || strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
-				return nil
+				// A day directory removed concurrently by log rotation must
+				// not short-circuit coverage verification for later days.
+				continue
 			}
 			return fmt.Errorf("list the peer's metadata log %s/%s: %v", SystemLogDir, d.name, err)
 		}

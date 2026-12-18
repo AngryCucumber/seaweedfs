@@ -425,6 +425,18 @@ func (m *Manager) persistOrLog() {
 	}
 }
 
+// rollbackDiskWithPersistHeld immediately rewrites state.json from committed
+// in-memory state after a post-writeFile abort while persistMu is still held,
+// preventing a subsequent restart from resurrecting aborted state.
+func (m *Manager) rollbackDiskWithPersistHeld() {
+	m.mu.Lock()
+	m.diskRev = 0
+	m.mu.Unlock()
+	if err := m.persistWithLockHeld(); err != nil {
+		glog.Errorf("license: rollback %s: %v", m.stateFile, err)
+	}
+}
+
 func (m *Manager) bumpLocked() {
 	m.rev++
 	m.version.Add(1)
@@ -488,7 +500,7 @@ func (m *Manager) tick() {
 	now := m.now()
 	m.refreshClock(now)
 	m.mu.Lock()
-	saveClock := m.timeNow().Sub(m.lastClockSave) >= watermarkPersistSeconds*time.Second
+	saveClock := !m.isDurableLocked() || m.timeNow().Sub(m.lastClockSave) >= watermarkPersistSeconds*time.Second
 	m.mu.Unlock()
 	if saveClock {
 		m.persistOrLog()
@@ -694,9 +706,7 @@ func (m *Manager) Import(raw []byte) (*ImportOutcome, error) {
 
 	if !m.raft.IsLeader() || m.raft.Term() != term {
 		if needWrite {
-			m.mu.Lock()
-			m.diskRev = 0
-			m.mu.Unlock()
+			m.rollbackDiskWithPersistHeld()
 		}
 		m.persistMu.Unlock()
 		return nil, errorf(CodeNotLeader, "lost leadership while persisting certificate")

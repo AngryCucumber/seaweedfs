@@ -3,11 +3,14 @@ package http
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/license"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -173,5 +176,79 @@ func TestComboRegression_RetriedFetchChunkDataGzipAndEncryptedFailover(t *testin
 	n2, err := RetriedFetchChunkData(buf2, []string{srv.URL + "/bad-enc", srv.URL + "/good-enc"}, cipherKey, false, true, 0)
 	if err != nil || n2 != len(payload) || !bytes.Equal(buf2[:n2], payload) {
 		t.Fatalf("P2 #8 regression: RetriedFetchChunkData encrypted failover failed: n=%d err=%v", n2, err)
+	}
+}
+
+// TestRootFix_EncryptedHttpBoundsGzip404AndLicenseDenied covers Round-3 Step 4 HTTP fixes:
+//   - P0 #8a: readEncryptedUrl rejects negative offset, negative size, and overflow without panic
+//   - P0 #8b: getAuthenticatedWithHeader returns retryable=true on corrupt-gzip/truncated encrypted body
+//   - P2 #33: getAuthenticatedWithHeader checks LicenseDenied before gzip.NewReader
+//   - P2 #34: getAuthenticatedWithHeader returns retryable=true + ErrNotFound on HTTP 404
+func TestRootFix_EncryptedHttpBoundsGzip404AndLicenseDenied(t *testing.T) {
+	InitGlobalHttpClient()
+	cipherKey := util.GenCipherKey()
+	plain := []byte("0123456789abcdef")
+	enc, err := util.Encrypt(plain, cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write(enc)
+	_ = zw.Close()
+	badGz := append([]byte(nil), gz.Bytes()...)
+	badGz[len(badGz)-2] ^= 0xFF
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write(enc)
+		case "/badgz":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(badGz)
+		case "/denied-gz":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set(license.ReasonHeader, string(license.ReasonExpired))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("plain error body"))
+		case "/404":
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// P0 #8a: bounds & overflow checks never panic.
+	for _, tc := range []struct {
+		off  int64
+		size int
+	}{
+		{-1, 4},
+		{0, -1},
+		{math.MaxInt64, 1},
+		{5, math.MaxInt},
+		{10, 10},
+	} {
+		retryable, err := readEncryptedUrl(srv.URL+"/ok", "", nil, cipherKey, false, false, tc.off, tc.size, func([]byte) {
+			t.Errorf("fn should not be called on out-of-bounds (%d, %d)", tc.off, tc.size)
+		})
+		if err == nil || !retryable {
+			t.Fatalf("P0 #8a regression (%d,%d): retryable=%v err=%v, want retryable error", tc.off, tc.size, retryable, err)
+		}
+	}
+
+	// P0 #8b: corrupt gzip encrypted body returns retryable=true.
+	if retryable, err := readEncryptedUrl(srv.URL+"/badgz", "", nil, cipherKey, false, true, 0, len(plain), func([]byte) {}); err == nil || !retryable {
+		t.Fatalf("P0 #8b regression: corrupt gzip encrypted chunk returned retryable=%v err=%v, want retryable=true", retryable, err)
+	}
+
+	// P2 #33: 403 LicenseDenied + Content-Encoding: gzip + non-gzip body returns ErrLicenseDenied (non-retryable).
+	if retryable, err := readEncryptedUrl(srv.URL+"/denied-gz", "", nil, cipherKey, false, true, 0, len(plain), func([]byte) {}); retryable || !errors.Is(err, ErrLicenseDenied) {
+		t.Fatalf("P2 #33 regression: 403+gzip returned retryable=%v err=%v, want non-retryable ErrLicenseDenied", retryable, err)
+	}
+
+	// P2 #34: 404 returns retryable=true + ErrNotFound.
+	if retryable, err := readEncryptedUrl(srv.URL+"/404", "", nil, cipherKey, false, true, 0, len(plain), func([]byte) {}); !retryable || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("P2 #34 regression: 404 encrypted chunk returned retryable=%v err=%v, want retryable ErrNotFound", retryable, err)
 	}
 }

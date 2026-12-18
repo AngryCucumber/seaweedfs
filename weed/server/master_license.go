@@ -86,6 +86,18 @@ func parseValidPort(s string) (uint16, error) {
 	return uint16(p), nil
 }
 
+func isValidPeerHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] <= ' ' || host[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func safeMasterGrpcAddress(addr string) (string, error) {
 	if addr == "" {
 		return "", errors.New("empty master address")
@@ -94,8 +106,8 @@ func safeMasterGrpcAddress(addr string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid master address %q: %w", addr, err)
 	}
-	if host == "" {
-		return "", fmt.Errorf("empty host in master address %q", addr)
+	if !isValidPeerHost(host) {
+		return "", fmt.Errorf("invalid host in master address %q", addr)
 	}
 	if dot := strings.LastIndex(portStr, "."); dot >= 0 {
 		httpPart := portStr[:dot]
@@ -211,7 +223,7 @@ type masterPeers struct {
 
 func (p masterPeers) call(peer string, fn func(client master_pb.SeaweedClient) error) error {
 	grpcAddr := peer
-	if host, portStr, err := net.SplitHostPort(grpcAddr); err != nil || host == "" || func() bool { _, pErr := parseValidPort(portStr); return pErr != nil }() {
+	if host, portStr, err := net.SplitHostPort(grpcAddr); err != nil || !isValidPeerHost(host) || func() bool { _, pErr := parseValidPort(portStr); return pErr != nil }() {
 		// Fallback for callers passing a SeaweedFS ServerAddress ("host:http.grpc")
 		// without terminating the process via pb.ServerToGrpcAddress's glog.Fatalf.
 		var convErr error
@@ -223,6 +235,16 @@ func (p masterPeers) call(peer string, fn func(client master_pb.SeaweedClient) e
 	return pb.WithGrpcClient(false, 0, func(conn *grpc.ClientConn) error {
 		return fn(master_pb.NewSeaweedClient(conn))
 	}, grpcAddr, false, p.ms.grpcDialOption)
+}
+
+// Probe checks whether a prospective replacement master responds over gRPC
+// using the public status-only GetLicense RPC so a fresh node whose -peers
+// excludes the outgoing leader does not reject the probe via checkLicensePeer.
+func (p masterPeers) Probe(ctx context.Context, peer string) error {
+	return p.call(peer, func(client master_pb.SeaweedClient) error {
+		_, err := client.GetLicense(ctx, &master_pb.GetLicenseRequest{IncludeState: false})
+		return err
+	})
 }
 
 func (p masterPeers) GetLicense(ctx context.Context, peer string) (st license.State, err error) {

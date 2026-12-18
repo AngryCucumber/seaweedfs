@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -15,9 +16,18 @@ import (
 
 type stubMetaSaveFiler struct {
 	filer_pb.UnimplementedSeaweedFilerServer
+	entries []*filer_pb.Entry
 }
 
-func (s *stubMetaSaveFiler) ListEntries(*filer_pb.ListEntriesRequest, filer_pb.SeaweedFiler_ListEntriesServer) error {
+func (s *stubMetaSaveFiler) ListEntries(req *filer_pb.ListEntriesRequest, stream filer_pb.SeaweedFiler_ListEntriesServer) error {
+	if req.Directory != "/" {
+		return nil
+	}
+	for _, e := range s.entries {
+		if err := stream.Send(&filer_pb.ListEntriesResponse{Entry: e}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -80,5 +90,105 @@ func TestRegression_P2_FsMetaSaveToDevNullSucceeds(t *testing.T) {
 	}
 	if fiNull, err := os.Lstat(symNull); err != nil || fiNull.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("P2 #7 regression: fs.meta.save broke symlink->/dev/null: err=%v mode=%v", err, fiNull)
+	}
+}
+
+// TestRootFix_FsMetaSaveWriteErrorAndMultiHopSymlinks covers Round-3 Step 6:
+//   - P0 #6: dst.Write failure (real FIFO EPIPE) propagates as non-nil error instead of reporting success
+//   - P1 #23: multi-hop dangling symlinks resolve to final target preserving every link, and symlink loops fail with ELOOP without destroying links
+func TestRootFix_FsMetaSaveWriteErrorAndMultiHopSymlinks(t *testing.T) {
+	// Generate ~256 KiB of entries so writes to a closed-reader FIFO exceed pipe buffer and trigger EPIPE.
+	bigContent := bytes.Repeat([]byte("M"), 4096)
+	entries := make([]*filer_pb.Entry, 64)
+	for i := range entries {
+		entries[i] = &filer_pb.Entry{
+			Name:       filepath.Join("file-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26)))),
+			Content:    bigContent,
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(bigContent))},
+		}
+	}
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, &stubMetaSaveFiler{entries: entries})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+
+	env := &CommandEnv{
+		env: map[string]string{"pwd": "/"},
+		option: &ShellOptions{
+			FilerAddress:   pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port),
+			GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+		},
+	}
+	cmd := &commandFsMetaSave{}
+
+	// P0 #6: Real FIFO whose reader closes immediately -> dst.Write gets EPIPE -> cmd.Do MUST fail!
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "broken.fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		f, err := os.OpenFile(fifo, os.O_RDONLY, 0)
+		if err == nil {
+			buf := make([]byte, 1)
+			_, _ = f.Read(buf)
+			_ = f.Close()
+		}
+	}()
+	var out bytes.Buffer
+	err = cmd.Do([]string{"-o", fifo, "/"}, env, &out)
+	<-readerDone
+	if err == nil {
+		t.Fatal("P0 #6 regression: fs.meta.save silently returned nil despite dst.Write EPIPE on FIFO")
+	}
+
+	// P1 #23a: Symlink loop a -> b -> a must fail with ELOOP and NOT destroy either symlink!
+	loopA := filepath.Join(dir, "loopA")
+	loopB := filepath.Join(dir, "loopB")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	err = cmd.Do([]string{"-o", loopA, "/"}, env, &out)
+	if err == nil {
+		t.Fatalf("P1 #23a regression: symlink loop unexpectedly succeeded")
+	}
+	for _, p := range []string{loopA, loopB} {
+		if fi, lerr := os.Lstat(p); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("P1 #23a regression: symlink loop destroyed symlink %s (err=%v)", p, lerr)
+		}
+	}
+
+	// P1 #23b: 2-hop dangling symlink hop1 -> hop2 -> final.meta creates final.meta preserving both links!
+	finalPath := filepath.Join(dir, "final.meta")
+	hop2 := filepath.Join(dir, "hop2")
+	hop1 := filepath.Join(dir, "hop1")
+	if err := os.Symlink("final.meta", hop2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("hop2", hop1); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmd.Do([]string{"-o", hop1, "/"}, env, &out); err != nil {
+		t.Fatalf("P1 #23b regression: 2-hop dangling symlink failed: %v", err)
+	}
+	for _, p := range []string{hop1, hop2} {
+		if fi, lerr := os.Lstat(p); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("P1 #23b regression: 2-hop dangling symlink clobbered %s", p)
+		}
+	}
+	if fi, serr := os.Stat(finalPath); serr != nil || fi.Size() == 0 {
+		t.Fatalf("P1 #23b regression: final.meta missing or empty (err=%v)", serr)
 	}
 }

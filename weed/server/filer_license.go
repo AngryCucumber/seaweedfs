@@ -91,6 +91,9 @@ func (fs *FilerServer) licenseCanRenameEntry(oldParent util.FullPath, oldName st
 	if fs.licenseAllowRead() {
 		return nil
 	}
+	if !strings.HasPrefix(string(oldParent), "/") || !strings.HasPrefix(string(newParent), "/") {
+		return status.Error(codes.InvalidArgument, "license: rename paths must be absolute")
+	}
 	src := path.Clean(string(oldParent.Child(oldName)))
 	dst := path.Clean(string(newParent.Child(newName)))
 	srcDir, srcBase := path.Dir(src), path.Base(src)
@@ -244,23 +247,65 @@ func setContentHiddenHeader(w http.ResponseWriter, hidden bool) {
 }
 
 // licenseMergeHiddenContent applies the write rules of contract 5.3 to an
-// incoming entry that has content_hidden set. existing may be nil; it is
-// then looked up.
+// incoming entry that has content_hidden set. When in references an
+// already-persisted HardLinkId different from existing, the shared hard-link
+// KV blob is authoritative so overwriting an unrelated file at fullpath never
+// leaks its bytes into the target hard link.
 func (fs *FilerServer) licenseMergeHiddenContent(ctx context.Context, fullpath util.FullPath, existing *filer.Entry, in *filer_pb.Entry) error {
-	if existing == nil && len(in.Content) == 0 {
-		found, err := fs.filer.FindEntry(ctx, fullpath)
-		if err != nil && err != filer_pb.ErrNotFound {
-			return err
-		}
-		existing = found
-		if existing == nil && len(in.HardLinkId) > 0 {
-			// A new name of a hard link shares the data of its other names.
-			if existing, err = fs.hardLinkEntry(ctx, in.HardLinkId); err != nil {
+	if len(in.Content) == 0 {
+		if len(in.HardLinkId) > 0 && (existing == nil || !bytes.Equal(existing.HardLinkId, in.HardLinkId)) {
+			hlExisting, err := fs.hardLinkEntry(ctx, in.HardLinkId)
+			if err != nil {
 				return err
 			}
+			if hlExisting != nil {
+				existing = hlExisting
+			}
+		}
+		if existing == nil {
+			found, err := fs.filer.FindEntry(ctx, fullpath)
+			if err != nil && err != filer_pb.ErrNotFound {
+				return err
+			}
+			existing = found
 		}
 	}
 	return mergeHiddenContent(existing, in)
+}
+
+// licensePreserveLegacyContent resolves the authoritative stored entry for a
+// flagless (content_hidden==false) client write and restores its stored inline
+// content when appropriate (8.23 item M5 / 8.24 N4). When in references an
+// already-persisted HardLinkId, the shared hard-link KV blob takes precedence
+// over any unrelated entry currently at fullpath.
+func (fs *FilerServer) licensePreserveLegacyContent(ctx context.Context, fullpath util.FullPath, pathExisting *filer.Entry, lookupPath bool, in *filer_pb.Entry) {
+	if len(in.Content) != 0 || len(in.GetChunks()) != 0 || filer.FileSize(in) == 0 {
+		return
+	}
+	allowRead := fs.licenseAllowRead()
+	existing := pathExisting
+	fromDifferentHardLink := false
+	if len(in.HardLinkId) > 0 {
+		if hlFound, hlErr := fs.hardLinkEntry(ctx, in.HardLinkId); hlErr == nil && hlFound != nil {
+			if existing == nil && lookupPath {
+				if found, findErr := fs.filer.FindEntry(ctx, fullpath); findErr == nil {
+					existing = found
+				}
+			}
+			if existing == nil || !bytes.Equal(existing.HardLinkId, in.HardLinkId) {
+				fromDifferentHardLink = true
+			}
+			existing = hlFound
+		}
+	}
+	if existing == nil && lookupPath {
+		if found, findErr := fs.filer.FindEntry(ctx, fullpath); findErr == nil {
+			existing = found
+		}
+	}
+	if existing != nil && licenseKeepsStoredContentWithMode(existing, in, allowRead && !fromDifferentHardLink) {
+		in.Content = existing.Content
+	}
 }
 
 // hardLinkEntry returns the shared data of a hard link, or nil.

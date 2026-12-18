@@ -5,7 +5,11 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -17,8 +21,13 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
 
-	rawOldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
-	rawNewParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	rawOldStr := filepath.ToSlash(req.OldDirectory)
+	rawNewStr := filepath.ToSlash(req.NewDirectory)
+	if !strings.HasPrefix(rawOldStr, "/") || !strings.HasPrefix(rawNewStr, "/") {
+		return nil, status.Errorf(codes.InvalidArgument, "rename directories must be absolute: %q => %q", req.OldDirectory, req.NewDirectory)
+	}
+	rawOldParent := util.FullPath(rawOldStr)
+	rawNewParent := util.FullPath(rawNewStr)
 
 	if err := fs.filer.CanRenameEntry(rawOldParent, req.OldName, rawNewParent, req.NewName); err != nil {
 		return nil, err
@@ -28,6 +37,9 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	newFull := util.FullPath(path.Clean(string(rawNewParent.Child(req.NewName))))
 	oldDir, oldName := oldFull.DirAndName()
 	newDir, newName := newFull.DirAndName()
+	if oldFull == "/" || newFull == "/" || oldName == "" || newName == "" {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid rename path: %q => %q", oldFull, newFull)
+	}
 	oldParent := util.FullPath(oldDir)
 	newParent := util.FullPath(newDir)
 
@@ -65,8 +77,13 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 
 	glog.V(1).Infof("StreamRenameEntry %v", req)
 
-	rawOldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
-	rawNewParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	rawOldStr := filepath.ToSlash(req.OldDirectory)
+	rawNewStr := filepath.ToSlash(req.NewDirectory)
+	if !strings.HasPrefix(rawOldStr, "/") || !strings.HasPrefix(rawNewStr, "/") {
+		return status.Errorf(codes.InvalidArgument, "rename directories must be absolute: %q => %q", req.OldDirectory, req.NewDirectory)
+	}
+	rawOldParent := util.FullPath(rawOldStr)
+	rawNewParent := util.FullPath(rawNewStr)
 
 	if err := fs.filer.CanRenameEntry(rawOldParent, req.OldName, rawNewParent, req.NewName); err != nil {
 		return err
@@ -76,6 +93,9 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	newFull := util.FullPath(path.Clean(string(rawNewParent.Child(req.NewName))))
 	oldDir, oldName := oldFull.DirAndName()
 	newDir, newName := newFull.DirAndName()
+	if oldFull == "/" || newFull == "/" || oldName == "" || newName == "" {
+		return status.Errorf(codes.InvalidArgument, "invalid rename path: %q => %q", oldFull, newFull)
+	}
 	oldParent := util.FullPath(oldDir)
 	newParent := util.FullPath(newDir)
 

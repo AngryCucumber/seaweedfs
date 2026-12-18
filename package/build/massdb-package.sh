@@ -16,6 +16,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 OUT=${OUT:-$ROOT/dist}
 ARCHS=${ARCH:-arm64 amd64}
+ARCHS=${ARCHS//$'\r'/}
 
 die() {
 	echo "massdb-package: $*" >&2
@@ -50,7 +51,7 @@ set +f
 # Canonicalize relative TRUST path before changing working directories.
 if [ -n "${TRUST:-}" ]; then
 	[ -f "$TRUST" ] || die "找不到信任清单 $TRUST"
-	TRUST=$(cd "$(dirname "$TRUST")" && pwd)/$(basename "$TRUST")
+	TRUST=$(cd "$(dirname -- "$TRUST")" && pwd)/$(basename -- "$TRUST")
 fi
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/massdb-package.XXXXXX")
