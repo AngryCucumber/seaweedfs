@@ -560,7 +560,7 @@ func (m *Manager) notifyReconciledLocked() {
 // Reconciling reports whether this master is leader but has not finished
 // reconciling for the current term.
 func (m *Manager) Reconciling() bool {
-	return m.raft.IsLeader() && m.reconciled.Load() != m.raft.Term()+1
+	return m.raft != nil && m.raft.IsLeader() && m.reconciled.Load() != m.raft.Term()+1
 }
 
 // WaitReconciled waits until this master is a reconciled leader, waking
@@ -693,6 +693,11 @@ func (m *Manager) Import(raw []byte) (*ImportOutcome, error) {
 	}
 
 	if !m.raft.IsLeader() || m.raft.Term() != term {
+		if needWrite {
+			m.mu.Lock()
+			m.diskRev = 0
+			m.mu.Unlock()
+		}
 		m.persistMu.Unlock()
 		return nil, errorf(CodeNotLeader, "lost leadership while persisting certificate")
 	}

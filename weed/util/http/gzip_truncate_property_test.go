@@ -124,3 +124,54 @@ func TestProperty_TruncatedFullChunkAndGzipTrailerIntegrity(t *testing.T) {
 		srv.Close()
 	}
 }
+
+// TestComboRegression_RetriedFetchChunkDataGzipAndEncryptedFailover covers P2 #6 & P2 #8:
+// Buffering RetriedFetchChunkData must fail over from a corrupt-gzip or corrupt-encrypted
+// replica 1 to a healthy replica 2 instead of aborting on replica 1.
+func TestComboRegression_RetriedFetchChunkDataGzipAndEncryptedFailover(t *testing.T) {
+	InitGlobalHttpClient()
+	payload := bytes.Repeat([]byte("X"), 80*1024)
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, _ = zw.Write(payload)
+	_ = zw.Close()
+	goodGz := gzBuf.Bytes()
+	badGz := append([]byte(nil), goodGz...)
+	badGz[len(badGz)-1] ^= 0xFF
+
+	cipherKey := util.GenCipherKey()
+	goodEnc, err := util.Encrypt(payload, cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEnc := append([]byte(nil), goodEnc...)
+	badEnc[len(badEnc)-1] ^= 0xFF
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad-gz":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(badGz)
+		case "/good-gz":
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(goodGz)
+		case "/bad-enc":
+			_, _ = w.Write(badEnc)
+		case "/good-enc":
+			_, _ = w.Write(goodEnc)
+		}
+	}))
+	defer srv.Close()
+
+	buf := make([]byte, len(payload))
+	n, err := RetriedFetchChunkData(buf, []string{srv.URL + "/bad-gz", srv.URL + "/good-gz"}, nil, true, true, 0)
+	if err != nil || n != len(payload) || !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("P2 #6 regression: RetriedFetchChunkData gzip failover failed: n=%d err=%v", n, err)
+	}
+
+	buf2 := make([]byte, len(payload))
+	n2, err := RetriedFetchChunkData(buf2, []string{srv.URL + "/bad-enc", srv.URL + "/good-enc"}, cipherKey, false, true, 0)
+	if err != nil || n2 != len(payload) || !bytes.Equal(buf2[:n2], payload) {
+		t.Fatalf("P2 #8 regression: RetriedFetchChunkData encrypted failover failed: n=%d err=%v", n2, err)
+	}
+}

@@ -65,12 +65,22 @@ func TestRegression_P0_S3WriteFilePreservesErrLicenseDenied(t *testing.T) {
 		t.Fatalf("P0-REM-1 regression: s3RemoteStorageClient.WriteFile lost ErrLicenseDenied through awserr: %v", err)
 	}
 
-	// Also verify batched awserr wrapping preserves ErrLicenseDenied.
+	// Also verify batched awserr wrapping preserves ErrLicenseDenied AND awserr.Error chain,
+	// and errors.Join multi-unwrap works.
 	batched := awserr.NewBatchError("BatchedUploadError", "upload failed", []error{
 		awserr.New("ReadRequestBody", "unable to read body", fmt.Errorf("403: %w", util_http.ErrLicenseDenied)),
 	})
 	wrapped := preserveAwsLicenseDenied(batched)
 	if !errors.Is(wrapped, util_http.ErrLicenseDenied) {
 		t.Fatalf("preserveAwsLicenseDenied lost ErrLicenseDenied inside BatchedErrors: %v", wrapped)
+	}
+	var ae awserr.Error
+	if !errors.As(wrapped, &ae) || ae.Code() != "BatchedUploadError" {
+		t.Fatalf("P3 #11b regression: preserveAwsLicenseDenied broke awserr.Error chain: %v", wrapped)
+	}
+	joined := errors.Join(errors.New("other"), awserr.New("ReadBody", "read failed", util_http.ErrLicenseDenied))
+	wrappedJoined := preserveAwsLicenseDenied(joined)
+	if !errors.Is(wrappedJoined, util_http.ErrLicenseDenied) {
+		t.Fatalf("P3 #11b regression: awsErrContains missed multi-unwrap errors.Join: %v", wrappedJoined)
 	}
 }

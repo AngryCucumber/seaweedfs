@@ -64,6 +64,8 @@ type VolumeServer struct {
 	knownVolServers         map[string]struct{}
 	knownVolDenied          map[string]time.Time
 	knownVolRefreshedAt     time.Time
+	knownVolNextSeq         uint64
+	knownVolAppliedSeq      uint64
 }
 
 func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
@@ -218,12 +220,17 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 	)
 	now := time.Now()
 	vs.knownVolMu.Lock()
+	for k, ts := range vs.knownVolDenied {
+		if now.Sub(ts) >= negCacheTTL {
+			delete(vs.knownVolDenied, k)
+		}
+	}
 	if vs.knownVolServers != nil && now.Sub(vs.knownVolRefreshedAt) < cacheTTL {
 		if _, ok := vs.knownVolServers[target]; ok {
 			vs.knownVolMu.Unlock()
 			return true
 		}
-		if deniedAt, ok := vs.knownVolDenied[target]; ok && now.Sub(deniedAt) < negCacheTTL {
+		if _, ok := vs.knownVolDenied[target]; ok {
 			vs.knownVolMu.Unlock()
 			return false
 		}
@@ -235,6 +242,8 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 			return false
 		}
 	}
+	vs.knownVolNextSeq++
+	refreshSeq := vs.knownVolNextSeq
 	vs.knownVolMu.Unlock()
 
 	master := vs.GetMaster(ctx)
@@ -270,19 +279,22 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 	}
 	refreshedAt := time.Now()
 	vs.knownVolMu.Lock()
-	vs.knownVolServers = servers
-	vs.knownVolRefreshedAt = refreshedAt
-	_, ok := servers[target]
+	for k, ts := range vs.knownVolDenied {
+		if refreshedAt.Sub(ts) >= negCacheTTL {
+			delete(vs.knownVolDenied, k)
+		}
+	}
+	if refreshSeq > vs.knownVolAppliedSeq {
+		vs.knownVolServers = servers
+		vs.knownVolRefreshedAt = refreshedAt
+		vs.knownVolAppliedSeq = refreshSeq
+	}
+	_, ok := vs.knownVolServers[target]
 	if ok {
 		delete(vs.knownVolDenied, target)
-	} else {
+	} else if refreshSeq == vs.knownVolAppliedSeq {
 		if vs.knownVolDenied == nil {
 			vs.knownVolDenied = make(map[string]time.Time)
-		}
-		for k, ts := range vs.knownVolDenied {
-			if refreshedAt.Sub(ts) >= negCacheTTL {
-				delete(vs.knownVolDenied, k)
-			}
 		}
 		if len(vs.knownVolDenied) < maxNegCacheSize {
 			vs.knownVolDenied[target] = refreshedAt

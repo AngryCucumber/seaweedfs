@@ -192,11 +192,19 @@ func (wfs *WFS) maybeReadEntry(inode uint64) (path util.FullPath, fh *FileHandle
 	}
 	var found bool
 	if fh, found = wfs.fhMap.FindFileHandle(inode); found {
-		entry = fh.UpdateEntry(func(entry *filer_pb.Entry) {
-			if entry != nil && fh.entry.Attributes == nil {
-				entry.Attributes = &filer_pb.FuseAttributes{}
-			}
-		})
+		fh.entryLock.RLock()
+		entry = fh.GetEntry().GetEntry()
+		needAttr := entry != nil && entry.Attributes == nil
+		fh.entryLock.RUnlock()
+		if needAttr {
+			fh.entryLock.Lock()
+			entry = fh.UpdateEntry(func(e *filer_pb.Entry) {
+				if e != nil && e.Attributes == nil {
+					e.Attributes = &filer_pb.FuseAttributes{}
+				}
+			})
+			fh.entryLock.Unlock()
+		}
 	} else {
 		entry, status = wfs.maybeLoadEntry(path)
 	}

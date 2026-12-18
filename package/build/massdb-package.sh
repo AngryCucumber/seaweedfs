@@ -22,16 +22,30 @@ die() {
 	exit 1
 }
 
-# Pre-validate all target architectures without pathname globbing.
+# Pre-validate all target architectures without pathname globbing, across all
+# whitespace (including newlines), and deduplicate repeated entries.
 arch_list=()
-read -r -a arch_list <<<"$ARCHS"
-[ ${#arch_list[@]} -gt 0 ] || die "ARCH 不能为空（支持 arm64 或 amd64）"
-for arch in "${arch_list[@]}"; do
+seen_archs=" "
+set -f
+for arch in $ARCHS; do
 	case $arch in
-	arm64 | amd64) ;;
-	*) die "不支持的 ARCH: ${arch}（arm64 或 amd64）" ;;
+	arm64 | amd64)
+		case $seen_archs in
+		*" $arch "*) ;;
+		*)
+			arch_list+=("$arch")
+			seen_archs+="$arch "
+			;;
+		esac
+		;;
+	*)
+		set +f
+		die "不支持的 ARCH: ${arch}（arm64 或 amd64）"
+		;;
 	esac
 done
+set +f
+[ ${#arch_list[@]} -gt 0 ] || die "ARCH 不能为空（支持 arm64 或 amd64）"
 
 # Canonicalize relative TRUST path before changing working directories.
 if [ -n "${TRUST:-}" ]; then

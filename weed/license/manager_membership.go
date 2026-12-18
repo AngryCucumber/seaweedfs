@@ -91,6 +91,18 @@ func (m *Manager) probePeer(id, _ string) error {
 	return nil
 }
 
+// ProbeMaster checks that a prospective master peer at address responds to a
+// peer GetLicense RPC before removing an existing voter to free a license slot.
+func (m *Manager) ProbeMaster(ctx context.Context, address string) error {
+	if m.peers == nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, peerRPCTimeout)
+	defer cancel()
+	_, err := m.peers.GetLicense(probeCtx, address)
+	return err
+}
+
 // RetryPromotion promotes id again if JoinMaster left it a nonvoter, probing
 // outside opMu first so flapping peers never stall imports or removals.
 func (m *Manager) RetryPromotion(ctx context.Context, id string) error {
@@ -333,9 +345,10 @@ func (m *Manager) DisconnectNode(t NodeType, addr string) {
 	}
 	delete(m.conns, key)
 	delete(m.connInstance, key)
-	// Check leadership inside m.mu so a follower that already received a new
-	// leader's SyncLedger never mutates its follower ledger copy.
-	if !m.raft.IsLeader() {
+	// Check both leadership and reconciliation inside m.mu so neither a
+	// follower nor an unreconciled new leader mutates its synced ledger copy
+	// (which could otherwise forge a colliding LedgerVersion in an older term).
+	if !m.raft.IsLeader() || m.reconciled.Load() != m.raft.Term()+1 {
 		return
 	}
 	if m.ledger.Disconnect(t, addr, m.now()) {

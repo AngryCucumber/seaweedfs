@@ -91,7 +91,10 @@ type MetricsSnapshot struct {
 func (m *Manager) Metrics() MetricsSnapshot {
 	now := m.now()
 	reconciling := m.Reconciling()
-	mem, _ := m.raft.Membership()
+	var mem Membership
+	if m.raft != nil {
+		mem, _ = m.raft.Membership()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -126,11 +129,20 @@ func (m *Manager) statusReasonLocked(reconciling bool, now int64) Reason {
 // Status describes the license state as seen by this master.
 func (m *Manager) Status() *Status {
 	now := m.now()
-	leader := m.raft.IsLeader()
-	term := m.raft.Term()
-	reconciling := leader && m.reconciled.Load() != term+1
-	leaderID := m.raft.Leader()
-	mem, _ := m.raft.Membership()
+	var (
+		leader      bool
+		term        uint64
+		reconciling bool
+		leaderID    string
+		mem         Membership
+	)
+	if m.raft != nil {
+		leader = m.raft.IsLeader()
+		term = m.raft.Term()
+		reconciling = leader && m.reconciled.Load() != term+1
+		leaderID = m.raft.Leader()
+		mem, _ = m.raft.Membership()
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

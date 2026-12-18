@@ -1,15 +1,22 @@
 package weed_server
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/raft"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb"
@@ -23,6 +30,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -630,5 +638,506 @@ func TestRegression_P2_ServerEdgeCases(t *testing.T) {
 	}
 	if string(got.Content) != "hello" {
 		t.Fatalf("P2 regression: legacy CreateEntry chmod right after renewal wiped content: got %q, want \"hello\"", got.Content)
+	}
+}
+
+type comboMasterVolServer struct {
+	master_pb.UnimplementedSeaweedServer
+	mu        sync.Mutex
+	nodes     []*master_pb.DataNodeInfo
+	calls     atomic.Int32
+	onVolList func(callNum int32) []*master_pb.DataNodeInfo
+}
+
+func (s *comboMasterVolServer) VolumeList(context.Context, *master_pb.VolumeListRequest) (*master_pb.VolumeListResponse, error) {
+	c := s.calls.Add(1)
+	var nodes []*master_pb.DataNodeInfo
+	if s.onVolList != nil {
+		nodes = s.onVolList(c)
+	} else {
+		s.mu.Lock()
+		nodes = append([]*master_pb.DataNodeInfo(nil), s.nodes...)
+		s.mu.Unlock()
+	}
+	return &master_pb.VolumeListResponse{
+		TopologyInfo: &master_pb.TopologyInfo{
+			DataCenterInfos: []*master_pb.DataCenterInfo{{
+				RackInfos: []*master_pb.RackInfo{{DataNodeInfos: nodes}},
+			}},
+		},
+	}, nil
+}
+
+type comboFakePeers struct {
+	mu        sync.Mutex
+	reachable map[string]bool
+}
+
+func (p *comboFakePeers) ok(peer string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reachable[peer]
+}
+
+func (p *comboFakePeers) GetLicense(_ context.Context, peer string) (license.State, error) {
+	if !p.ok(peer) {
+		return license.State{}, fmt.Errorf("unreachable %s", peer)
+	}
+	return license.State{}, nil
+}
+
+func (p *comboFakePeers) GetLedger(_ context.Context, peer string) (license.LedgerSnapshot, error) {
+	if !p.ok(peer) {
+		return license.LedgerSnapshot{}, fmt.Errorf("unreachable %s", peer)
+	}
+	return license.LedgerSnapshot{}, nil
+}
+
+func (p *comboFakePeers) SyncLicense(_ context.Context, peer string, _ license.LeaderInfo, s license.State) (license.State, error) {
+	if !p.ok(peer) {
+		return license.State{}, fmt.Errorf("unreachable %s", peer)
+	}
+	return s, nil
+}
+
+func (p *comboFakePeers) SyncLedger(_ context.Context, peer string, _ license.LeaderInfo, _ license.LedgerSnapshot) error {
+	if !p.ok(peer) {
+		return fmt.Errorf("unreachable %s", peer)
+	}
+	return nil
+}
+
+type comboNopFSM struct{}
+
+func (*comboNopFSM) Apply(*raft.Log) interface{}         { return nil }
+func (*comboNopFSM) Snapshot() (raft.FSMSnapshot, error) { return comboNopSnap{}, nil }
+func (*comboNopFSM) Restore(io.ReadCloser) error         { return nil }
+
+type comboNopSnap struct{}
+
+func (comboNopSnap) Persist(sink raft.SnapshotSink) error { return sink.Close() }
+func (comboNopSnap) Release()                             {}
+
+// TestComboRegression_ServerRenameLicenseAndPathSecurity covers:
+//   - P0 #4: StreamRenameEntry with NewDirectory="/etc", NewName="../data/exfil.txt" must hide content
+//   - P0 #5a: Moving directory /topics/ns/my.offset -> /etc/exfil blocked under denied license
+//   - P0 #5b: Moving regular file /etc -> /topics/topic.conf blocked under denied license
+//   - P2 #10: NewName containing "/" cannot bypass cross-collection or self-subdir checks
+//   - P3 #15: Non-exempt file-to-file rename inside /topics stays allowed under denied license
+func TestComboRegression_ServerRenameLicenseAndPathSecurity(t *testing.T) {
+	ctx := context.Background()
+
+	// P0 #4: StreamRenameEntry NewDirectory="/etc" + NewName="../data/exfil.txt" must hide content.
+	fs := newTestFilerServerForCounterexample(t, false)
+	fs.filer.DirBucketsPath = "/buckets"
+	for _, e := range []*filer.Entry{
+		{FullPath: util.FullPath("/data/secret.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 15}, Content: []byte("TOP-SECRET-1234")},
+		{FullPath: util.FullPath("/data/secret2.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 15}, Content: []byte("TOP-SECRET-5678")},
+		{FullPath: util.FullPath("/topics/ns/my.offset/secret.dat"), Attr: filer.Attr{Mode: 0644, FileSize: 18}, Content: []byte("TOPIC-CHILD-SECRET")},
+		{FullPath: util.FullPath("/topics/t1/seg1.dat"), Attr: filer.Attr{Mode: 0644, FileSize: 4}, Content: []byte("data")},
+	} {
+		if err := fs.filer.CreateEntry(ctx, e, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s1 := &captureRenameStream{ctx: ctx}
+	if err := fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/data", OldName: "secret.txt",
+		NewDirectory: "/etc", NewName: "../data/exfil.txt",
+	}, s1); err != nil {
+		t.Fatalf("StreamRenameEntry within /data failed: %v", err)
+	}
+	for _, m := range s1.msgs {
+		if ne := m.GetEventNotification().GetNewEntry(); ne != nil && len(ne.Content) > 0 {
+			t.Fatalf("P0 #4 regression: StreamRenameEntry leaked inline content %q via NewDirectory=/etc + NewName=../data/exfil.txt", ne.Content)
+		}
+	}
+
+	s2 := &captureRenameStream{ctx: ctx}
+	if err := fs.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{
+		OldDirectory: "/data", OldName: "secret2.txt",
+		NewDirectory: "/topics", NewName: "../data/topic.conf",
+	}, s2); err != nil {
+		t.Fatalf("StreamRenameEntry within /data failed: %v", err)
+	}
+	for _, m := range s2.msgs {
+		if ne := m.GetEventNotification().GetNewEntry(); ne != nil && len(ne.Content) > 0 {
+			t.Fatalf("P0 #4 regression: StreamRenameEntry leaked inline content %q via NewDirectory=/topics + NewName=../data/topic.conf", ne.Content)
+		}
+	}
+
+	// P0 #5a: Moving directory /topics/ns/my.offset -> /etc/exfil must be denied.
+	if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/topics/ns", OldName: "my.offset",
+		NewDirectory: "/etc", NewName: "exfil",
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("P0 #5a regression: moving /topics/ns/my.offset dir to /etc/exfil returned %v, want PermissionDenied", err)
+	}
+
+	// P0 #5b: Moving regular file literally at /etc -> /topics/topic.conf must be denied.
+	fsFileEtc := newTestFilerServerForCounterexample(t, false)
+	if err := fsFileEtc.filer.CreateEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath("/etc"), Attr: filer.Attr{Mode: 0644, FileSize: 14}, Content: []byte("ROOT-ETC-FILE!"),
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsFileEtc.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/", OldName: "etc",
+		NewDirectory: "/topics", NewName: "topic.conf",
+	}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("P0 #5b regression: moving regular file /etc to /topics/topic.conf returned %v, want PermissionDenied", err)
+	}
+
+	// P3 #15: Non-exempt file-to-file rename inside /topics stays allowed under denied license.
+	if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/topics/t1", OldName: "seg1.dat",
+		NewDirectory: "/topics/t1", NewName: "seg2.dat",
+	}); err != nil {
+		t.Fatalf("P3 #15 regression: non-exempt file rename inside /topics failed: %v", err)
+	}
+
+	// P2 #10: NewName containing "/" cannot bypass cross-collection or self-subdir checks.
+	fsValid := newTestFilerServerForCounterexample(t, true)
+	fsValid.filer.DirBucketsPath = "/buckets"
+	if err := fsValid.filer.CreateEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath("/data/a.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 3}, Content: []byte("abc"),
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsValid.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/data", OldName: "a.txt",
+		NewDirectory: "/buckets", NewName: "prod/a.txt",
+	}); err == nil {
+		t.Fatal("P2 #10 regression: AtomicRenameEntry allowed cross-collection move via NewName=prod/a.txt")
+	}
+	if err := fsValid.filer.CreateEntry(ctx, &filer.Entry{
+		FullPath: util.FullPath("/data/dir/f.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 1}, Content: []byte("x"),
+	}, false, false, nil, false, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsValid.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
+		OldDirectory: "/data", OldName: "dir",
+		NewDirectory: "/", NewName: "data/dir/sub",
+	}); err == nil {
+		t.Fatal("P2 #10 regression: AtomicRenameEntry allowed self-subdir move via NewName=data/dir/sub")
+	}
+}
+
+// TestComboRegression_LegacyHardLinkAndTouchAfterRenewal covers:
+//   - P0 #6: 2-step legacy flagless Link (UpdateEntry + CreateEntry OExcl=true/false) after renewal preserves shared content
+//   - P2 #11: Legacy touch (Mtime-only update preserving original MD5) after renewal preserves content
+func TestComboRegression_LegacyHardLinkAndTouchAfterRenewal(t *testing.T) {
+	ctx := context.Background()
+	origBytes := []byte("hello")
+	origMd5Arr := md5.Sum(origBytes)
+	origMd5 := origMd5Arr[:]
+
+	for _, oExcl := range []bool{false, true} {
+		for _, withMd5 := range []bool{false, true} {
+			fs := newTestFilerServerForCounterexample(t, true)
+			var md5Val []byte
+			if withMd5 {
+				md5Val = origMd5
+			}
+			if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+				FullPath: util.FullPath("/d/a"),
+				Attr:     filer.Attr{Mode: 0644, FileSize: 5, Mtime: time.Unix(1000, 0), Crtime: time.Unix(1000, 0), Md5: md5Val},
+				Content:  origBytes,
+			}, false, false, nil, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			hlID := filer.NewHardLinkId()
+			if _, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+				Directory: "/d",
+				Entry: &filer_pb.Entry{
+					Name: "a", HardLinkId: hlID, HardLinkCounter: 2,
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Mtime: 1000, Crtime: 1000, Md5: md5Val},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+				Directory: "/d", OExcl: oExcl,
+				Entry: &filer_pb.Entry{
+					Name: "b", HardLinkId: hlID, HardLinkCounter: 2,
+					Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5, Mtime: 1005, Crtime: 1000, Md5: md5Val},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{"/d/a", "/d/b"} {
+				got, err := fs.filer.FindEntry(ctx, util.FullPath(p))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got.Content) != "hello" {
+					t.Fatalf("P0 #6 regression (oExcl=%v md5=%v): %s content wiped to %q", oExcl, withMd5, p, got.Content)
+				}
+			}
+		}
+	}
+
+	// P2 #11: Legacy touch with matching original MD5 after renewal must not wipe content.
+	for _, op := range []string{"CreateEntry", "UpdateEntry"} {
+		fs := newTestFilerServerForCounterexample(t, true)
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath: util.FullPath("/d/f"),
+			Attr:     filer.Attr{Mode: 0644, FileSize: 5, Mtime: time.Unix(1000, 0), Crtime: time.Unix(1000, 0), Md5: origMd5},
+			Content:  origBytes,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		in := &filer_pb.Entry{
+			Name: "f",
+			Attributes: &filer_pb.FuseAttributes{
+				FileMode: 0644, FileSize: 5, Mtime: 2000, Crtime: 1000, Md5: origMd5,
+			},
+		}
+		if op == "CreateEntry" {
+			if _, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{Directory: "/d", Entry: in}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{Directory: "/d", Entry: in}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, _ := fs.filer.FindEntry(ctx, util.FullPath("/d/f"))
+		if !bytes.Equal(got.Content, origBytes) {
+			t.Fatalf("P2 #11 regression (%s): legacy touch with matching MD5 wiped content to %q", op, got.Content)
+		}
+	}
+}
+
+// TestComboRegression_RaftUpdatePeersVolumeCacheAndMasterPeers covers:
+//   - P1 #7a: At-quota unreachable replacement preserves 3-node HA quorum
+//   - P1 #7b: At-quota leader-only replacement breaks deadlock once replacement is reachable
+//   - P2 #12a: Stale expired knownVolDenied entries do not poison cache after ok==true refresh
+//   - P2 #12b: Slow older VolumeList refresh cannot overwrite newer refresh
+//   - P3 #14: masterPeers.call rejects empty-host ":<port>"
+func TestComboRegression_RaftUpdatePeersVolumeCacheAndMasterPeers(t *testing.T) {
+	ctx := context.Background()
+
+	// P3 #14: masterPeers.call rejects ":<port>".
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gSrv := grpc.NewServer()
+	master_pb.RegisterSeaweedServer(gSrv, &stubMasterPeerServer{})
+	go gSrv.Serve(lis)
+	defer gSrv.Stop()
+	peers := masterPeers{ms: &MasterServer{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials())}}
+	if _, err := peers.GetLedger(ctx, fmt.Sprintf(":%d", lis.Addr().(*net.TCPAddr).Port)); err == nil {
+		t.Fatal("P3 #14 regression: masterPeers.call(\":port\") bypassed empty-host validation")
+	}
+
+	// P2 #12a & #12b: isClusterVolumeServer stale negCache pruning + monotonic refresh sequencing.
+	lisVol, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	volMaster := &comboMasterVolServer{
+		nodes: []*master_pb.DataNodeInfo{{Id: "127.0.0.1:8081", GrpcPort: 18081}},
+	}
+	gVol := grpc.NewServer()
+	master_pb.RegisterSeaweedServer(gVol, volMaster)
+	go gVol.Serve(lisVol)
+	defer gVol.Stop()
+	masterAddr := pb.NewServerAddress("127.0.0.1", 0, lisVol.Addr().(*net.TCPAddr).Port)
+
+	vs := &VolumeServer{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), currentMaster: masterAddr}
+	// Seed 64 expired negative-cache entries and a fresh ok refresh.
+	vs.knownVolDenied = make(map[string]time.Time)
+	expired := time.Now().Add(-2 * time.Second)
+	for i := 0; i < 64; i++ {
+		vs.knownVolDenied[fmt.Sprintf("198.51.100.%d:18080", i+1)] = expired
+	}
+	volMaster.mu.Lock()
+	volMaster.nodes = append(volMaster.nodes, &master_pb.DataNodeInfo{Id: "127.0.0.1:8091", GrpcPort: 18091})
+	volMaster.mu.Unlock()
+	if !vs.isClusterVolumeServer(ctx, "127.0.0.1:8091.18091") {
+		t.Fatal("vol_new1 rejected")
+	}
+	volMaster.mu.Lock()
+	volMaster.nodes = append(volMaster.nodes, &master_pb.DataNodeInfo{Id: "127.0.0.1:8092", GrpcPort: 18092})
+	volMaster.mu.Unlock()
+	if !vs.isClusterVolumeServer(ctx, "127.0.0.1:8092.18092") {
+		t.Fatal("P2 #12a regression: expired knownVolDenied entries poisoned cache and rejected vol_new2")
+	}
+
+	// Out-of-order concurrent refreshes: slow R1 must not overwrite newer R2.
+	vs2 := &VolumeServer{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), currentMaster: masterAddr}
+	r1Started := make(chan struct{})
+	r1Release := make(chan struct{})
+	r2Done := make(chan struct{})
+	volMaster.calls.Store(0)
+	volMaster.onVolList = func(callNum int32) []*master_pb.DataNodeInfo {
+		if callNum == 1 {
+			close(r1Started)
+			<-r1Release
+			return []*master_pb.DataNodeInfo{{Id: "127.0.0.1:8081", GrpcPort: 18081}}
+		}
+		return []*master_pb.DataNodeInfo{
+			{Id: "127.0.0.1:8081", GrpcPort: 18081},
+			{Id: "127.0.0.1:8099", GrpcPort: 18099},
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = vs2.isClusterVolumeServer(ctx, "127.0.0.1:8081.18081")
+	}()
+	<-r1Started
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if !vs2.isClusterVolumeServer(ctx, "127.0.0.1:8099.18099") {
+			t.Errorf("R2 failed to see 127.0.0.1:8099")
+		}
+		close(r2Done)
+	}()
+	<-r2Done
+	close(r1Release)
+	wg.Wait()
+	volMaster.onVolList = nil
+	vs2.knownVolMu.Lock()
+	_, stillCached := vs2.knownVolServers["127.0.0.1:18099"]
+	vs2.knownVolMu.Unlock()
+	if !stillCached {
+		t.Fatal("P2 #12b regression: slow stale VolumeList R1 overwrote newer R2 cache")
+	}
+
+	// P1 #7a & #7b: RaftServer.updatePeers at max_master_nodes=3.
+	start3NodeRaft := func(t *testing.T, initial []string, target []string, reach map[string]bool) (*RaftServer, *raft.Raft, func()) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, license.StateFileName), []byte(fmt.Sprintf(`{"schema_version":1,"cluster_id":%q}`, licensetest.ClusterID)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Unix()
+		licPath := filepath.Join(dir, "license.jwt")
+		if err := os.WriteFile(licPath, []byte(licensetest.Certificate(1, now-3600, now+3600, license.FeatureDataRead)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		nodes := make(map[string]*raft.Raft)
+		trans := make(map[string]*raft.InmemTransport)
+		var cfg raft.Configuration
+		for _, p := range initial {
+			hc := raft.DefaultConfig()
+			hc.LocalID = raft.ServerID(p)
+			hc.HeartbeatTimeout = 40 * time.Millisecond
+			hc.ElectionTimeout = 40 * time.Millisecond
+			hc.LeaderLeaseTimeout = 40 * time.Millisecond
+			hc.CommitTimeout = 5 * time.Millisecond
+			_, tr := raft.NewInmemTransport(raft.ServerAddress(pb.ServerAddress(p).ToGrpcAddress()))
+			ms := raft.NewInmemStore()
+			rn, err := raft.NewRaft(hc, &comboNopFSM{}, ms, ms, raft.NewInmemSnapshotStore(), tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodes[p] = rn
+			trans[p] = tr
+			cfg.Servers = append(cfg.Servers, raft.Server{ID: raft.ServerID(p), Address: raft.ServerAddress(pb.ServerAddress(p).ToGrpcAddress()), Suffrage: raft.Voter})
+		}
+		for a, ta := range trans {
+			for b, tb := range trans {
+				if a != b {
+					ta.Connect(tb.LocalAddr(), tb)
+				}
+			}
+		}
+		if err := nodes[initial[0]].BootstrapCluster(cfg).Error(); err != nil {
+			t.Fatal(err)
+		}
+		var leaderID string
+		var leaderRaft *raft.Raft
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && leaderRaft == nil {
+			for id, rn := range nodes {
+				if rn.State() == raft.Leader {
+					leaderID, leaderRaft = id, rn
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if leaderRaft == nil {
+			t.Fatal("raft failed to elect leader")
+		}
+		ms := &MasterServer{Topo: &topology.Topology{HashicorpRaft: leaderRaft}}
+		mgr, err := license.NewManager(license.ManagerOption{
+			Self: leaderID, Dir: dir, LicenseFile: licPath, Trust: licensetest.Trust(t),
+			Raft: masterRaft{ms}, Peers: &comboFakePeers{reachable: reach},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopCh := make(chan struct{})
+		go mgr.Run(stopCh)
+		rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := mgr.WaitReconciled(rCtx); err != nil {
+			close(stopCh)
+			t.Fatalf("WaitReconciled: %v", err)
+		}
+		pm := make(map[string]pb.ServerAddress)
+		for _, tp := range target {
+			if tp == "LEADER" {
+				tp = leaderID
+			} else if tp == "KEEP_FOLLOWERS" {
+				for _, ip := range initial {
+					if ip != leaderID {
+						pm[ip] = pb.ServerAddress(ip)
+					}
+				}
+				continue
+			}
+			pm[tp] = pb.ServerAddress(tp)
+		}
+		return &RaftServer{peers: pm, serverAddr: pb.ServerAddress(leaderID), RaftHashicorp: leaderRaft, license: mgr}, leaderRaft, func() {
+			close(stopCh)
+			for _, rn := range nodes {
+				rn.Shutdown()
+			}
+		}
+	}
+
+	// P1 #7a: At-quota unreachable replacements must NOT remove healthy voters!
+	rs1, lr1, cleanup1 := start3NodeRaft(t,
+		[]string{"127.0.0.1:9341", "127.0.0.1:9342", "127.0.0.1:9343"},
+		[]string{"LEADER", "127.0.0.1:9344", "127.0.0.1:9345"},
+		map[string]bool{"127.0.0.1:19341": true, "127.0.0.1:19342": true, "127.0.0.1:19343": true},
+	)
+	defer cleanup1()
+	rs1.updatePeers()
+	voters := 0
+	for _, s := range lr1.GetConfiguration().Configuration().Servers {
+		if s.Suffrage == raft.Voter {
+			voters++
+		}
+	}
+	if voters != 3 {
+		t.Fatalf("P1 #7a regression: unreachable replacements at quota collapsed 3-node HA quorum to %d voters", voters)
+	}
+
+	// P1 #7b: At-quota leader-only replacement with reachable peer removes obsolete leader safely!
+	rs2, lr2, cleanup2 := start3NodeRaft(t,
+		[]string{"127.0.0.1:9351", "127.0.0.1:9352", "127.0.0.1:9353"},
+		[]string{"KEEP_FOLLOWERS", "127.0.0.1:9354"},
+		map[string]bool{"127.0.0.1:19351": true, "127.0.0.1:19352": true, "127.0.0.1:19353": true, "127.0.0.1:19354": true},
+	)
+	defer cleanup2()
+	rs2.updatePeers()
+	hasOldLeader := false
+	for _, s := range lr2.GetConfiguration().Configuration().Servers {
+		if string(s.ID) == string(rs2.serverAddr) {
+			hasOldLeader = true
+		}
+	}
+	if hasOldLeader {
+		t.Fatalf("P1 #7b regression: leader-only replacement at quota remained deadlocked with old leader %s", rs2.serverAddr)
 	}
 }

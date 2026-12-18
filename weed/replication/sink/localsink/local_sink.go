@@ -102,7 +102,10 @@ func (localsink *LocalSink) CreateEntry(key string, entry *filer_pb.Entry, signa
 
 	dstPath := util.ToShortFileName(key)
 	dir := filepath.Dir(dstPath)
-	mode := os.FileMode(entry.Attributes.FileMode)
+	var mode os.FileMode
+	if entry.Attributes != nil {
+		mode = os.FileMode(entry.Attributes.FileMode)
+	}
 	return repl_util.StreamEntryToWriter(entry, localsink.filerSource, func(ctx context.Context) (io.WriteCloser, error) {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			glog.V(4).Infof("Create Directory key: %s", dir)

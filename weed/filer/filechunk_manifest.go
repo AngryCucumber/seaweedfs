@@ -137,6 +137,9 @@ func retriedStreamFetchChunkData(writer io.Writer, urlStrings []string, jwt stri
 			var localProcessed int
 			var writeErr error
 			shouldRetry, err = util_http.ReadUrlAsStreamWithHeader(urlString+"?readDeleted=true", jwt, extraHeader, cipherKey, isGzipped, isFullChunk, offset, size, func(data []byte) {
+				if writeErr != nil {
+					return
+				}
 				if totalWritten > localProcessed {
 					toBeSkipped := totalWritten - localProcessed
 					if len(data) <= toBeSkipped {
@@ -151,11 +154,12 @@ func retriedStreamFetchChunkData(writer io.Writer, urlStrings []string, jwt stri
 				localProcessed += writtenCount
 				totalWritten += writtenCount
 			})
-			if !shouldRetry {
-				break
-			}
 			if writeErr != nil {
 				err = writeErr
+				shouldRetry = false
+				break
+			}
+			if !shouldRetry {
 				break
 			}
 			if err != nil {

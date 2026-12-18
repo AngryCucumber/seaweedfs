@@ -18,6 +18,7 @@ var licenseDeniedRetryInterval = 5 * time.Second
 
 type MetadataProcessor struct {
 	activeJobs           map[uint64]*filer_pb.SubscribeMetadataResponse
+	pendingJobs          map[uint64]int64
 	nextJobID            uint64
 	hasAborted           bool
 	abortedMinTs         int64
@@ -34,6 +35,7 @@ func NewMetadataProcessor(fn pb.ProcessMetadataFunc, concurrency int, offsetTsNs
 	t := &MetadataProcessor{
 		fn:               fn,
 		activeJobs:       make(map[uint64]*filer_pb.SubscribeMetadataResponse),
+		pendingJobs:      make(map[uint64]int64),
 		concurrencyLimit: concurrency,
 		stopCh:           make(chan struct{}),
 	}
@@ -70,14 +72,26 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 	t.activeJobsLock.Lock()
 	defer t.activeJobsLock.Unlock()
 
-	for !t.stopped() && (len(t.activeJobs) >= t.concurrencyLimit || t.conflictsWith(resp)) {
-		t.activeJobsCond.Wait()
-	}
 	if t.stopped() {
 		return
 	}
 	t.nextJobID++
 	jobID := t.nextJobID
+	// Register pending TsNs BEFORE waiting for a concurrency/path slot so an
+	// active job with equal or larger TsNs completing while we wait cannot
+	// advance processedTsWatermark past this queued event.
+	t.pendingJobs[jobID] = resp.TsNs
+	for !t.stopped() && (len(t.activeJobs) >= t.concurrencyLimit || t.conflictsWith(resp)) {
+		t.activeJobsCond.Wait()
+	}
+	delete(t.pendingJobs, jobID)
+	if t.stopped() {
+		if !t.hasAborted || resp.TsNs < t.abortedMinTs {
+			t.hasAborted = true
+			t.abortedMinTs = resp.TsNs
+		}
+		return
+	}
 	t.activeJobs[jobID] = resp
 	go func() {
 		completed := false
@@ -90,13 +104,21 @@ func (t *MetadataProcessor) AddSyncJob(resp *filer_pb.SubscribeMetadataResponse)
 					t.abortedMinTs = resp.TsNs
 				}
 			} else if !t.stopped() && (!t.hasAborted || resp.TsNs < t.abortedMinTs) {
-				// Advance watermark only when no active job has an older or
-				// equal TsNs, and never past any aborted/unfinished job.
+				// Advance watermark only when no active or pending job has an
+				// older or equal TsNs, and never past any aborted/unfinished job.
 				isOldest := true
 				for _, other := range t.activeJobs {
 					if resp.TsNs >= other.TsNs {
 						isOldest = false
 						break
+					}
+				}
+				if isOldest {
+					for _, pendingTs := range t.pendingJobs {
+						if resp.TsNs >= pendingTs {
+							isOldest = false
+							break
+						}
 					}
 				}
 				if isOldest && resp.TsNs > t.processedTsWatermark.Load() {

@@ -287,53 +287,58 @@ func checkBootstrapLogCoverage(ctx context.Context, client filer_pb.SeaweedFiler
 	if err != nil && status.Code(err) != codes.NotFound && !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
 		return fmt.Errorf("list the peer's metadata log %s: %v", SystemLogDir, err)
 	}
-	var earliestDay string
-	var earliestDayTime time.Time
+	type logDay struct {
+		name string
+		ts   time.Time
+	}
+	var days []logDay
 	for _, name := range dayNames {
 		t, parseErr := time.Parse("2006-01-02", name)
 		if parseErr != nil {
 			continue
 		}
-		if earliestDay == "" || name < earliestDay {
-			earliestDay = name
-			earliestDayTime = t
-		}
+		days = append(days, logDay{name: name, ts: t})
 	}
-	if earliestDay == "" {
+	if len(days) == 0 {
 		return nil
 	}
+	sort.Slice(days, func(i, j int) bool { return days[i].name < days[j].name })
 	effectiveCut := since.UTC().Add(LogFlushInterval)
-	if effectiveCut.Before(earliestDayTime) {
-		return fmt.Errorf("the peer's metadata log starts on %s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", earliestDay, since.UTC().Format(time.RFC3339))
-	}
-	// If the cut lands on the earliest day, also inspect intra-day HH-MM log
-	// files when available so pruned same-day logs are caught too.
-	if earliestDay == since.UTC().Format("2006-01-02") || earliestDay == effectiveCut.Format("2006-01-02") {
-		fileNames, err := listNames(SystemLogDir+"/"+earliestDay, false)
+	for _, d := range days {
+		if effectiveCut.Before(d.ts) {
+			return fmt.Errorf("the peer's metadata log starts on %s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", d.name, since.UTC().Format(time.RFC3339))
+		}
+		fileNames, err := listNames(SystemLogDir+"/"+d.name, false)
 		if err != nil {
-			if status.Code(err) != codes.NotFound && !strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
-				return fmt.Errorf("list the peer's metadata log %s/%s: %v", SystemLogDir, earliestDay, err)
+			if status.Code(err) == codes.NotFound || strings.Contains(err.Error(), filer_pb.ErrNotFound.Error()) {
+				return nil
 			}
-		} else {
-			var earliestFile string
-			var earliestFileTime time.Time
-			for _, name := range fileNames {
-				// Real metadata log files are named "HH-MM.%08x" (filer_notify.go:97),
-				// matching filer_notify_read.go:204 which strips the suffix via FileNameBase.
-				hourMinute := util.FileNameBase(name)
-				t, parseErr := time.Parse("2006-01-02/15-04", earliestDay+"/"+hourMinute)
-				if parseErr != nil {
-					continue
-				}
-				if earliestFile == "" || hourMinute < earliestFile {
-					earliestFile = hourMinute
-					earliestFileTime = t
-				}
+			return fmt.Errorf("list the peer's metadata log %s/%s: %v", SystemLogDir, d.name, err)
+		}
+		var earliestFile string
+		var earliestFileTime time.Time
+		for _, name := range fileNames {
+			// Real metadata log files are named "HH-MM.%08x" (filer_notify.go:97),
+			// matching filer_notify_read.go:204 which strips the suffix via FileNameBase.
+			hourMinute := util.FileNameBase(name)
+			t, parseErr := time.Parse("2006-01-02/15-04", d.name+"/"+hourMinute)
+			if parseErr != nil {
+				continue
 			}
-			if earliestFile != "" && effectiveCut.Before(earliestFileTime) {
-				return fmt.Errorf("the peer's metadata log starts at %s/%s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", earliestDay, earliestFile, since.UTC().Format(time.RFC3339))
+			if earliestFile == "" || hourMinute < earliestFile {
+				earliestFile = hourMinute
+				earliestFileTime = t
 			}
 		}
+		if earliestFile == "" {
+			// Pruned day directories may remain empty after log rotation;
+			// continue to the next day directory to find the earliest actual log.
+			continue
+		}
+		if effectiveCut.Before(earliestFileTime) {
+			return fmt.Errorf("the peer's metadata log starts at %s/%s, after the bootstrap cut %v of an earlier attempt; changes since then cannot be replayed: empty this filer's store and start again", d.name, earliestFile, since.UTC().Format(time.RFC3339))
+		}
+		return nil
 	}
 	return nil
 }

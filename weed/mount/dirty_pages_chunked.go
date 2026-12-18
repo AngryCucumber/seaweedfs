@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/mount/page_writer"
@@ -12,11 +13,12 @@ import (
 type ChunkedDirtyPages struct {
 	fh             *FileHandle
 	writeWaitGroup sync.WaitGroup
+	errMu          sync.Mutex
 	lastErr        error
 	collection     string
 	replication    string
 	uploadPipeline *page_writer.UploadPipeline
-	hasWrites      bool
+	hasWrites      atomic.Bool
 }
 
 var (
@@ -38,7 +40,7 @@ func newMemoryChunkPages(fh *FileHandle, chunkSize int64) *ChunkedDirtyPages {
 }
 
 func (pages *ChunkedDirtyPages) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) {
-	pages.hasWrites = true
+	pages.hasWrites.Store(true)
 
 	glog.V(4).Infof("%v memory AddPage [%d, %d)", pages.fh.fh, offset, offset+int64(len(data)))
 	pages.uploadPipeline.SaveDataAt(data, offset, isSequential, tsNs)
@@ -47,18 +49,21 @@ func (pages *ChunkedDirtyPages) AddPage(offset int64, data []byte, isSequential 
 }
 
 func (pages *ChunkedDirtyPages) FlushData() error {
-	if !pages.hasWrites {
+	if !pages.hasWrites.Load() {
 		return nil
 	}
 	pages.uploadPipeline.FlushAll()
-	if pages.lastErr != nil {
-		return fmt.Errorf("flush data: %v", pages.lastErr)
+	pages.errMu.Lock()
+	err := pages.lastErr
+	pages.errMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("flush data: %v", err)
 	}
 	return nil
 }
 
 func (pages *ChunkedDirtyPages) ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64) {
-	if !pages.hasWrites {
+	if !pages.hasWrites.Load() {
 		return
 	}
 	return pages.uploadPipeline.MaybeReadDataAt(data, startOffset, tsNs)
@@ -73,7 +78,9 @@ func (pages *ChunkedDirtyPages) saveChunkedFileIntervalToStorage(reader io.Reade
 	chunk, err := pages.fh.wfs.saveDataAsChunk(fileFullPath)(reader, fileName, offset, modifiedTsNs)
 	if err != nil {
 		glog.V(0).Infof("%v saveToStorage [%d,%d): %v", fileFullPath, offset, offset+size, err)
+		pages.errMu.Lock()
 		pages.lastErr = err
+		pages.errMu.Unlock()
 		return
 	}
 	pages.fh.addUploadedChunk(chunk)

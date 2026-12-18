@@ -66,7 +66,7 @@ func (fh *FileHandle) readFromChunks(buff []byte, offset int64) (int64, int64, e
 	}
 
 	if offset < int64(len(entry.Content)) {
-		if len(entry.Chunks) == 0 {
+		if len(entry.GetChunks()) == 0 {
 			want := int(min(int64(len(buff)), fileSize-offset))
 			n := copy(buff[:want], entry.Content[offset:])
 			if n < want {

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"math"
 	"math/rand"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -342,7 +343,7 @@ func (option *RemoteGatewayOptions) makeBucketedEventProcessor(filerSource *sour
 					return err
 				}
 				oldDest := toRemoteStorageLocation(oldBucket, util.NewFullPath(resp.Directory, message.OldEntry.Name), oldRemoteStorageMountLocation)
-				if newDest != nil && oldDest.Name == newDest.Name && oldDest.Bucket == newDest.Bucket && oldDest.Path == newDest.Path {
+				if newDest != nil && oldDest.Name == newDest.Name && oldDest.Bucket == newDest.Bucket && path.Clean(oldDest.Path) == path.Clean(newDest.Path) {
 					return nil
 				}
 				if message.OldEntry.IsDirectory {

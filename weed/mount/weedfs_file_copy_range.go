@@ -47,7 +47,11 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 	fhOutActiveLock := fhOut.wfs.fhLockTable.AcquireLock("CopyFileRange", fhOut.fh, util.ExclusiveLock)
 	defer fhOut.wfs.fhLockTable.ReleaseLock(fhOut.fh, fhOutActiveLock)
 
-	if fhOut.entry == nil {
+	fhOut.entryLock.RLock()
+	outEntry := fhOut.GetEntry().GetEntry()
+	outIsDir := outEntry != nil && outEntry.IsDirectory
+	fhOut.entryLock.RUnlock()
+	if outEntry == nil {
 		return 0, fuse.ENOENT
 	}
 
@@ -56,8 +60,21 @@ func (wfs *WFS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) 
 		defer fhIn.wfs.fhLockTable.ReleaseLock(fhIn.fh, fhInActiveLock)
 	}
 
+	var inIsDir bool
+	if fhIn.fh == fhOut.fh {
+		inIsDir = outIsDir
+	} else {
+		fhIn.entryLock.RLock()
+		inEntry := fhIn.GetEntry().GetEntry()
+		inIsDir = inEntry != nil && inEntry.IsDirectory
+		fhIn.entryLock.RUnlock()
+		if inEntry == nil {
+			return 0, fuse.ENOENT
+		}
+	}
+
 	// directories are not supported
-	if fhIn.entry.IsDirectory || fhOut.entry.IsDirectory {
+	if inIsDir || outIsDir {
 		return 0, fuse.EISDIR
 	}
 

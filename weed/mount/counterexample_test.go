@@ -10,11 +10,13 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
@@ -559,4 +561,305 @@ func TestRegression_P1_MountDoFlushVsLookupNoDataRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+type comboMountFilerServer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu          sync.Mutex
+	volHost     string
+	nextFid     atomic.Int64
+	lastCreated *filer_pb.Entry
+}
+
+func (s *comboMountFilerServer) AssignVolume(context.Context, *filer_pb.AssignVolumeRequest) (*filer_pb.AssignVolumeResponse, error) {
+	id := s.nextFid.Add(1)
+	return &filer_pb.AssignVolumeResponse{
+		FileId:   fmt.Sprintf("1,%08x", id),
+		Location: &filer_pb.Location{Url: s.volHost, PublicUrl: s.volHost},
+	}, nil
+}
+
+func (s *comboMountFilerServer) CreateEntry(_ context.Context, req *filer_pb.CreateEntryRequest) (*filer_pb.CreateEntryResponse, error) {
+	s.mu.Lock()
+	s.lastCreated = proto.Clone(req.Entry).(*filer_pb.Entry)
+	s.mu.Unlock()
+	return &filer_pb.CreateEntryResponse{}, nil
+}
+
+func (s *comboMountFilerServer) UpdateEntry(context.Context, *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	return &filer_pb.UpdateEntryResponse{}, nil
+}
+
+func (s *comboMountFilerServer) ListEntries(*filer_pb.ListEntriesRequest, filer_pb.SeaweedFiler_ListEntriesServer) error {
+	return nil
+}
+
+func (s *comboMountFilerServer) LookupVolume(context.Context, *filer_pb.LookupVolumeRequest) (*filer_pb.LookupVolumeResponse, error) {
+	return &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{
+		"1": {Locations: []*filer_pb.Location{{Url: s.volHost, PublicUrl: s.volHost}}},
+	}}, nil
+}
+
+func startComboMountServer(t *testing.T, volHandler http.HandlerFunc) (*WFS, *comboMountFilerServer) {
+	t.Helper()
+	util_http.InitGlobalHttpClient()
+	var volHost string
+	if volHandler != nil {
+		volSrv := httptest.NewServer(volHandler)
+		t.Cleanup(volSrv.Close)
+		volHost = strings.TrimPrefix(volSrv.URL, "http://")
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := &comboMountFilerServer{volHost: volHost}
+	gSrv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(gSrv, mf)
+	go gSrv.Serve(lis)
+	t.Cleanup(gSrv.Stop)
+
+	wfs := testWFS(t)
+	wfs.concurrentWriters = util.NewLimitedConcurrentExecutor(4)
+	wfs.option.FilerAddresses = []pb.ServerAddress{pb.NewServerAddress("127.0.0.1", 0, lis.Addr().(*net.TCPAddr).Port)}
+	wfs.option.GrpcDialOption = grpc.WithTransportCredentials(insecure.NewCredentials())
+	return wfs, mf
+}
+
+// TestComboRegression_MountSetAttrDoFlushAndDataRaces covers ALL 5 mount combo cracks:
+//   - P1 #4: SetAttr truncating mixed inline+chunked file to len(Content) < size <= 1 MiB must not zero-pad Content over chunks
+//   - P1 #5: doFlush must not double-map FilerToLocal UID/GID when inserting into metaCache
+//   - P1 #6: doFlush must preserve chunks appended concurrently by addUploadedChunk
+//   - P1 #9: Race-free concurrent GetAttr, Lookup, Read, Write, CopyFileRange, SetAttr, doFlush, AcquireFileHandle, addUploadedChunk
+func TestComboRegression_MountSetAttrDoFlushAndDataRaces(t *testing.T) {
+	t.Run("SetAttrMixedInlineAndChunkedTruncate", func(t *testing.T) {
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/1,00000001" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("WORLD"))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})
+		fh := wfs.testOpen("/d/mixed_trunc", &filer_pb.Entry{
+			Name:    "mixed_trunc",
+			Content: []byte("HELLO"),
+			Chunks: []*filer_pb.FileChunk{
+				{FileId: "1,00000001", Offset: 5, Size: 5, ModifiedTsNs: 100},
+			},
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10},
+		})
+		var out fuse.AttrOut
+		if st := wfs.SetAttr(nil, &fuse.SetAttrIn{
+			SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fh.inode}, Valid: fuse.FATTR_SIZE, Size: 8},
+		}, &out); st != fuse.OK {
+			t.Fatalf("SetAttr(size=8) failed: %v", st)
+		}
+		buf := make([]byte, 16)
+		n, err := readDataByFileHandle(buf, fh, 0)
+		if err != nil {
+			t.Fatalf("read after truncate: %v", err)
+		}
+		if string(buf[:n]) != "HELLOWOR" {
+			t.Fatalf("P1 #4 regression: mixed inline+chunked truncate read %q, want \"HELLOWOR\"", string(buf[:n]))
+		}
+	})
+
+	t.Run("DoFlushUidGidNoDoubleMap", func(t *testing.T) {
+		wfs, mf := startComboMountServer(t, nil)
+		mapper, err := meta_cache.NewUidGidMapper("1000:2000,500:1000", "1000:2000,500:1000")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wfs.option.UidGidMapper = mapper
+		wfs.metaCache = meta_cache.NewMetaCache(t.TempDir(), mapper, "/", func(util.FullPath) {}, func(util.FullPath) bool { return true }, wfs.invalidateHandle, wfs.ownMetaEvent)
+		t.Cleanup(wfs.metaCache.Shutdown)
+
+		fh := wfs.testOpen("/d/uidfile", &filer_pb.Entry{
+			Name:       "uidfile",
+			Content:    []byte("abc"),
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 3, Uid: 1000, Gid: 1000},
+		})
+		fh.entryLock.Lock()
+		fh.dirtyMetadata = true
+		fh.entryLock.Unlock()
+
+		if st := wfs.doFlush(fh, 1000, 1000); st != fuse.OK {
+			t.Fatalf("doFlush failed: %v", st)
+		}
+		mf.mu.Lock()
+		sentUid := mf.lastCreated.Attributes.Uid
+		mf.mu.Unlock()
+		if sentUid != 2000 {
+			t.Fatalf("filer received UID %d, want 2000", sentUid)
+		}
+		cached, err := wfs.metaCache.FindEntry(context.Background(), util.FullPath("/d/uidfile"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cached.Uid != 1000 || cached.Gid != 1000 {
+			t.Fatalf("P1 #5 regression: metaCache double-mapped UID/GID to %d/%d, want 1000/1000", cached.Uid, cached.Gid)
+		}
+	})
+
+	t.Run("DoFlushPreservesConcurrentUploadedChunks", func(t *testing.T) {
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"size":4}`))
+		})
+		fh := wfs.testOpen("/d/racechunk", &filer_pb.Entry{
+			Name: "racechunk",
+			Chunks: []*filer_pb.FileChunk{
+				{FileId: "1,00000001", Offset: 0, Size: 10, ModifiedTsNs: 100},
+			},
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10},
+		})
+		for iter := 0; iter < 40; iter++ {
+			fh.entryLock.Lock()
+			fh.entry.UpdateEntry(func(e *filer_pb.Entry) {
+				e.Chunks = []*filer_pb.FileChunk{
+					{FileId: "1,00000001", Offset: 0, Size: 10, ModifiedTsNs: 100},
+					{FileId: "1,00000002", Offset: 0, Size: 10, ModifiedTsNs: 200},
+				}
+			})
+			fh.dirtyMetadata = true
+			fh.entryLock.Unlock()
+
+			newChunk := &filer_pb.FileChunk{FileId: fmt.Sprintf("1,%08x", 0x1000+iter), Offset: 10, Size: 5, ModifiedTsNs: int64(300 + iter)}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = wfs.doFlush(fh, 0, 0)
+			}()
+			go func() {
+				defer wg.Done()
+				for j := 0; j < iter%7; j++ {
+					time.Sleep(time.Microsecond)
+				}
+				fh.addUploadedChunk(newChunk)
+			}()
+			wg.Wait()
+
+			fh.entryLock.RLock()
+			found := false
+			for _, c := range fh.GetEntry().GetChunks() {
+				if c.FileId == newChunk.FileId {
+					found = true
+					break
+				}
+			}
+			fh.entryLock.RUnlock()
+			if !found {
+				t.Fatalf("P1 #6 regression: iter=%d chunk %s dropped by concurrent doFlush", iter, newChunk.FileId)
+			}
+		}
+	})
+
+	t.Run("ConcurrentCoreOpsRaceFree", func(t *testing.T) {
+		wfs, _ := startComboMountServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost || r.Method == http.MethodPut {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"size":4}`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("1234567890"))
+		})
+		dirIno := wfs.inodeToPath.Lookup("/d", 0, true, false, 0, true)
+		entryA := &filer_pb.Entry{
+			Name:       "stress_a",
+			Content:    []byte("hello"),
+			Chunks:     []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 5, Size: 5, ModifiedTsNs: 100}},
+			Extended:   map[string][]byte{XATTR_PREFIX + "k1": []byte("v1")},
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 10},
+		}
+		entryB := &filer_pb.Entry{
+			Name:       "stress_b",
+			Content:    []byte("world"),
+			Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 5},
+		}
+		fhA := wfs.testOpen("/d/stress_a", proto.Clone(entryA).(*filer_pb.Entry))
+		fhB := wfs.testOpen("/d/stress_b", proto.Clone(entryB).(*filer_pb.Entry))
+		entryA.Attributes.Inode = fhA.inode
+		entryB.Attributes.Inode = fhB.inode
+		_ = wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/d", entryA))
+		_ = wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry("/d", entryB))
+
+		var wg sync.WaitGroup
+		stop := make(chan struct{})
+		run := func(fn func()) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+						fn()
+					}
+				}
+			}()
+		}
+		run(func() {
+			var out fuse.AttrOut
+			wfs.GetAttr(nil, &fuse.GetAttrIn{InHeader: fuse.InHeader{NodeId: fhA.inode}}, &out)
+		})
+		run(func() {
+			var out fuse.EntryOut
+			wfs.Lookup(nil, &fuse.InHeader{NodeId: dirIno}, "stress_a", &out)
+		})
+		run(func() {
+			buf := make([]byte, 8)
+			_, _ = wfs.Read(nil, &fuse.ReadIn{Fh: uint64(fhA.fh), Offset: 0, Size: 8}, buf)
+		})
+		run(func() {
+			_, _ = wfs.Write(nil, &fuse.WriteIn{Fh: uint64(fhA.fh), Offset: 0, Size: 4}, []byte("abcd"))
+		})
+		run(func() {
+			_ = wfs.doFlush(fhA, 0, 0)
+		})
+		run(func() {
+			_, _ = wfs.CopyFileRange(nil, &fuse.CopyFileRangeIn{
+				FhIn: uint64(fhB.fh), OffIn: 0, FhOut: uint64(fhA.fh), OffOut: 0, Len: 4,
+			})
+		})
+		run(func() {
+			_ = wfs.fhMap.AcquireFileHandle(wfs, fhB.inode, proto.Clone(entryB).(*filer_pb.Entry))
+			h := wfs.fhMap.AcquireFileHandle(wfs, fhA.inode, hiddenEntry("stress_a", 5))
+			h.entryLock.RLock()
+			if cur := h.GetEntry().GetEntry(); cur != nil && cur.ContentHidden {
+				t.Errorf("AcquireFileHandle regressed unhidden handle back to ContentHidden=true")
+			}
+			h.entryLock.RUnlock()
+		})
+		run(func() {
+			wfs.invalidateHandle("/d/stress_a", proto.Clone(entryA).(*filer_pb.Entry))
+		})
+		run(func() {
+			_ = wfs.SetXAttr(nil, &fuse.SetXAttrIn{InHeader: fuse.InHeader{NodeId: fhA.inode}}, "k2", []byte("val"))
+			_ = wfs.RemoveXAttr(nil, &fuse.InHeader{NodeId: fhA.inode}, "k2")
+			dest := make([]byte, 64)
+			_, _ = wfs.GetXAttr(nil, &fuse.InHeader{NodeId: fhA.inode}, "k2", dest)
+			_, _ = wfs.ListXAttr(nil, &fuse.InHeader{NodeId: fhA.inode}, dest)
+		})
+		run(func() {
+			var out fuse.AttrOut
+			wfs.SetAttr(nil, &fuse.SetAttrIn{
+				SetAttrInCommon: fuse.SetAttrInCommon{InHeader: fuse.InHeader{NodeId: fhA.inode}, Valid: fuse.FATTR_MODE, Mode: 0640},
+			}, &out)
+		})
+		var chunkSeq atomic.Int64
+		run(func() {
+			i := chunkSeq.Add(1)
+			fhA.addUploadedChunk(&filer_pb.FileChunk{
+				FileId: fmt.Sprintf("1,%08x", i+100), Offset: 10 + i, Size: 1, ModifiedTsNs: 200 + i,
+			})
+		})
+
+		time.Sleep(350 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+	})
 }

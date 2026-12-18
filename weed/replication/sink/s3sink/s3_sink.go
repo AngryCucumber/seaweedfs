@@ -219,7 +219,7 @@ func preserveAwsLicenseDenied(err error) error {
 		return err
 	}
 	if awsErrContains(err, util_http.ErrLicenseDenied) {
-		return fmt.Errorf("%v: %w", err, util_http.ErrLicenseDenied)
+		return fmt.Errorf("%w: %w", err, util_http.ErrLicenseDenied)
 	}
 	return err
 }
@@ -230,6 +230,17 @@ func awsErrContains(err, target error) bool {
 	}
 	if errors.Is(err, target) {
 		return true
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			if awsErrContains(sub, target) {
+				return true
+			}
+		}
+	} else if single, ok := err.(interface{ Unwrap() error }); ok {
+		if awsErrContains(single.Unwrap(), target) {
+			return true
+		}
 	}
 	var be awserr.BatchedErrors
 	if errors.As(err, &be) {

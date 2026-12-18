@@ -70,27 +70,56 @@ func isCleanPathExempt(dir, name string) bool {
 	return false
 }
 
-func isPathInExemptTree(full string) bool {
-	return full == "/etc" || strings.HasPrefix(full, filer.DirectoryEtcRoot) ||
-		full == filer.TopicsDir || strings.HasPrefix(full, filer.TopicsDir+"/")
+// licenseCanRename conservatively checks whether moving oldParent/oldName to
+// newParent/newName could launder hidden inline content into an exempt path
+// when the entry type (file vs directory) is unknown. Callers that have looked
+// up oldEntry should call licenseCanRenameEntry with oldEntry.IsDirectory().
+func (fs *FilerServer) licenseCanRename(oldParent util.FullPath, oldName string, newParent util.FullPath, newName string) error {
+	if err := fs.licenseCanRenameEntry(oldParent, oldName, false, newParent, newName); err != nil {
+		return err
+	}
+	return fs.licenseCanRenameEntry(oldParent, oldName, true, newParent, newName)
 }
 
-// licenseCanRename blocks moving a non-exempt path into an exempt directory
-// tree (/etc or /topics) while reads are denied, preventing clients from
-// laundering hidden inline content into an exempt path to read it unhidden.
-// Renames wholly within /etc or /topics (e.g. atomic config updates) stay allowed.
-func (fs *FilerServer) licenseCanRename(oldParent util.FullPath, oldName string, newParent util.FullPath, newName string) error {
+// licenseCanRenameEntry blocks moving a protected entry or directory tree into
+// a path that would expose previously hidden inline content while reads are
+// denied. For directories, moving from /topics into /etc is blocked because
+// non-exempt children would become exempt; for regular files, a non-exempt file
+// (including a regular file literally named /etc) cannot move to an exempt path,
+// while non-exempt file-to-file renames inside /topics stay allowed.
+func (fs *FilerServer) licenseCanRenameEntry(oldParent util.FullPath, oldName string, isDir bool, newParent util.FullPath, newName string) error {
 	if fs.licenseAllowRead() {
 		return nil
 	}
 	src := path.Clean(string(oldParent.Child(oldName)))
 	dst := path.Clean(string(newParent.Child(newName)))
+	srcDir, srcBase := path.Dir(src), path.Base(src)
 	dstDir, dstBase := path.Dir(dst), path.Base(dst)
-	if !licenseContentExempt(dstDir, dstBase) && !isPathInExemptTree(dst) {
+	inEtc := func(p string) bool {
+		return p == "/etc" || strings.HasPrefix(p, filer.DirectoryEtcRoot)
+	}
+	inTopics := func(p string) bool {
+		return p == filer.TopicsDir || strings.HasPrefix(p, filer.TopicsDir+"/")
+	}
+	if isDir {
+		if inEtc(dst) {
+			if inEtc(src) {
+				return nil
+			}
+			return status.Error(codes.PermissionDenied, "license: cannot move protected directory into /etc while reads are denied")
+		}
+		if inTopics(dst) {
+			if inEtc(src) || inTopics(src) {
+				return nil
+			}
+			return status.Error(codes.PermissionDenied, "license: cannot move protected directory into /topics while reads are denied")
+		}
 		return nil
 	}
-	srcDir, srcBase := path.Dir(src), path.Base(src)
-	if licenseContentExempt(srcDir, srcBase) || (src == "/etc" || strings.HasPrefix(src, filer.DirectoryEtcRoot)) {
+	if !licenseContentExempt(dstDir, dstBase) && dst != "/etc" && dst != filer.TopicsDir {
+		return nil
+	}
+	if licenseContentExempt(srcDir, srcBase) {
 		return nil
 	}
 	return status.Error(codes.PermissionDenied, "license: cannot move protected entry into exempt directory while reads are denied")
@@ -303,9 +332,11 @@ func licenseKeepsStoredContentWithMode(existing *filer.Entry, in *filer_pb.Entry
 	if (len(existing.Md5) > 0 || len(inMd5) > 0) && !bytes.Equal(existing.Md5, inMd5) {
 		return false
 	}
-	if allowRead && !hasNonMtimeMetadataMutation(existing, in) {
-		// Under a valid license, if no non-Mtime metadata field changed (e.g.
-		// a POSIX sparse zero overwrite or ftruncate(0)+ftruncate(N) updating
+	md5Matched := len(existing.Md5) > 0 && bytes.Equal(existing.Md5, inMd5)
+	if allowRead && !md5Matched && !hasNonMtimeMetadataMutation(existing, in) {
+		// Under a valid license, if no non-Mtime metadata field changed and
+		// the caller did not echo the existing non-empty content MD5 (e.g. a
+		// POSIX sparse zero overwrite or ftruncate(0)+ftruncate(N) updating
 		// Mtime with empty Content), do not resurrect old inline bytes.
 		return false
 	}

@@ -258,22 +258,36 @@ func (c ClockState) Merge(in ClockState, now int64) ClockState {
 	return c.MergeWithCert(in, nil, now)
 }
 
-// MergeWithCert applies a peer's clock state alongside the peer's verified
-// newest certificate (when present). If in.RepairSeq matches cert.Sequence,
-// cert.Claims.IssuedAt (not the leader's ticking in.Watermark) decides whether
-// the repair certificate was issued at or before local now, so normal NTP skew
-// behind the leader never blocks a valid clock repair.
+// MergeWithCert applies a peer's clock state alongside a single verified
+// certificate (when present). Prefer MergeWithCerts when both Newest and Prev
+// are available.
 func (c ClockState) MergeWithCert(in ClockState, cert *Certificate, now int64) ClockState {
+	return c.MergeWithCerts(in, Certs{Newest: cert}, now)
+}
+
+// MergeWithCerts applies a peer's clock state alongside the verified certificate
+// pair (Newest and Prev). If in.RepairSeq matches Newest or Prev's sequence,
+// that certificate's IssuedAt (not the leader's ticking in.Watermark) decides
+// whether the repair certificate was issued at or before local now, so normal
+// NTP skew behind the leader never blocks a valid clock repair—even after a
+// future-issued renewal moves the repair certificate into Prev.
+func (c ClockState) MergeWithCerts(in ClockState, certs Certs, now int64) ClockState {
 	switch {
 	case in.RepairSeq > c.RepairSeq:
-		if cert != nil && in.RepairSeq == cert.Claims.Sequence {
-			if cert.Claims.IssuedAt <= now {
+		var match *Certificate
+		if certs.Newest != nil && in.RepairSeq == certs.Newest.Claims.Sequence {
+			match = certs.Newest
+		} else if certs.Prev != nil && in.RepairSeq == certs.Prev.Claims.Sequence {
+			match = certs.Prev
+		}
+		if match != nil {
+			if match.Claims.IssuedAt <= now {
 				wm := in.Watermark
 				if wm > now {
 					wm = now
 				}
-				if wm < cert.Claims.IssuedAt {
-					wm = cert.Claims.IssuedAt
+				if wm < match.Claims.IssuedAt {
+					wm = match.Claims.IssuedAt
 				}
 				return ClockState{Watermark: wm, RepairSeq: in.RepairSeq}
 			}

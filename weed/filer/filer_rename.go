@@ -9,12 +9,31 @@ import (
 )
 
 func (f *Filer) CanRename(source, target util.FullPath, oldName string) error {
+	return f.canRenamePaths(util.FullPath(path.Clean(string(source.Child(oldName)))), util.FullPath(path.Clean(string(target))), false)
+}
+
+// CanRenameEntry validates a rename using both source and destination entry
+// names so path separators or ".." segments in newName cannot bypass bucket
+// isolation or self-subdirectory checks.
+func (f *Filer) CanRenameEntry(source util.FullPath, oldName string, target util.FullPath, newName string) error {
 	sourcePath := util.FullPath(path.Clean(string(source.Child(oldName))))
-	targetPath := util.FullPath(path.Clean(string(target)))
+	targetFull := util.FullPath(path.Clean(string(target.Child(newName))))
+	if targetFull == "/" {
+		return fmt.Errorf("mv: can not move to root directory")
+	}
+	return f.canRenamePaths(sourcePath, targetFull, true)
+}
+
+func (f *Filer) canRenamePaths(sourcePath, targetPath util.FullPath, targetIsFull bool) error {
 	if sourcePath == "/" {
 		return fmt.Errorf("mv: can not move root directory")
 	}
-	if targetPath == sourcePath || strings.HasPrefix(string(targetPath), string(sourcePath)+"/") {
+	checkDir := targetPath
+	if targetIsFull {
+		dir, _ := targetPath.DirAndName()
+		checkDir = util.FullPath(dir)
+	}
+	if checkDir == sourcePath || strings.HasPrefix(string(checkDir), string(sourcePath)+"/") {
 		return fmt.Errorf("mv: can not move directory to a subdirectory of itself")
 	}
 	if f.DirBucketsPath != "" {

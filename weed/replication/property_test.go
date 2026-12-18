@@ -24,6 +24,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/filersink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink/localsink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -462,5 +463,82 @@ func TestRegression_P1_LocalSinkMultiChunkDeniedPreservesExistingFile(t *testing
 	}
 	if len(entries) != 1 {
 		t.Fatalf("P1-REM-14 regression: orphan staging files left in %s: %d entries", dir, len(entries))
+	}
+}
+
+// TestComboRegression_CopyFromChunkViewsEncCorruptAndLocalSinkNilAttrs covers P2 #8:
+//   - 1-replica corrupt encrypted chunk returns error instead of silently returning nil
+//   - 2-replica corrupt encrypted chunk fails over cleanly to healthy replica 2
+//   - LocalSink.CreateEntry with entry.Attributes == nil does not panic
+func TestComboRegression_CopyFromChunkViewsEncCorruptAndLocalSinkNilAttrs(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+	cipherKey := util.GenCipherKey()
+	goodEnc, err := util.Encrypt([]byte("secret-payload!!"), cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badEnc := append([]byte(nil), goodEnc...)
+	badEnc[len(badEnc)-1] ^= 0xFF
+
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(badEnc)
+	}))
+	defer badSrv.Close()
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(goodEnc)
+	}))
+	defer goodSrv.Close()
+
+	startSrc := func(hosts []string) *source.FilerSource {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gSrv := grpc.NewServer()
+		filer_pb.RegisterSeaweedFilerServer(gSrv, &multiReplicaLookupFiler{hosts: hosts})
+		go gSrv.Serve(lis)
+		t.Cleanup(gSrv.Stop)
+		src := &source.FilerSource{}
+		if err := src.DoInitialize("", lis.Addr().String(), "/", false); err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+
+	entry := &filer_pb.Entry{
+		Name:       "enc.bin",
+		Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 16},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01020304", Offset: 0, Size: 16, CipherKey: cipherKey}},
+	}
+
+	// 1-replica enc-corrupt MUST return an error (not nil) and must NOT overwrite existing backup.
+	dir := t.TempDir()
+	target := filepath.Join(dir, "enc.bin")
+	if err := os.WriteFile(target, []byte("existing-good-backup"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ls1 := &localsink.LocalSink{Dir: dir}
+	ls1.SetSourceFiler(startSrc([]string{strings.TrimPrefix(badSrv.URL, "http://")}))
+	if err := ls1.CreateEntry(target, entry, nil); err == nil {
+		t.Fatal("P2 #8 regression: 1-replica enc-corrupt silently returned nil")
+	}
+	if got, _ := os.ReadFile(target); string(got) != "existing-good-backup" {
+		t.Fatalf("P2 #8 regression: 1-replica enc-corrupt overwrote backup with %q", got)
+	}
+
+	// 2-replica enc-corrupt -> healthy replica 2 MUST succeed!
+	ls2 := &localsink.LocalSink{Dir: dir}
+	ls2.SetSourceFiler(startSrc([]string{strings.TrimPrefix(badSrv.URL, "http://"), strings.TrimPrefix(goodSrv.URL, "http://")}))
+	if err := ls2.CreateEntry(target, entry, nil); err != nil {
+		t.Fatalf("P2 #8 regression: 2-replica enc-corrupt failed to fail over: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "secret-payload!!" {
+		t.Fatalf("unexpected failover content: %q", got)
+	}
+
+	// Nil Attributes on LocalSink.CreateEntry must not panic!
+	nilTarget := filepath.Join(dir, "nilattrs.bin")
+	if err := ls2.CreateEntry(nilTarget, &filer_pb.Entry{Name: "nilattrs.bin", Content: []byte("ok")}, nil); err != nil {
+		t.Fatalf("P2 #8 regression: LocalSink.CreateEntry with nil Attributes failed: %v", err)
 	}
 }

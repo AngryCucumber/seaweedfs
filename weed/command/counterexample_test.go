@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -339,5 +341,151 @@ func TestRegression_P1_MetadataProcessorSameTsAndCloseNeverAdvancePastDenied(t *
 
 	if wm := proc2.processedTsWatermark.Load(); wm >= 1000 {
 		t.Fatalf("P1-REM-15 regression (Close race): watermark advanced to %d past aborted denied event (TsNs=1000)", wm)
+	}
+}
+
+// TestComboRegression_CommandPendingWatermarkSymlinkAndCanonicalPath covers:
+//   - P1 #11: Job blocked in AddSyncJob (concurrency or path conflict) holds back watermark
+//   - P2 #7: resolveFilerCatTarget preserves symlinks to regular files & /dev/null
+//   - P3 #11a: Remote gateway same-dest check canonicalizes "//" and "/." in Path
+func TestComboRegression_CommandPendingWatermarkSymlinkAndCanonicalPath(t *testing.T) {
+	origInterval := licenseDeniedRetryInterval
+	licenseDeniedRetryInterval = 10 * time.Millisecond
+	defer func() { licenseDeniedRetryInterval = origInterval }()
+
+	// P1 #11: concurrency=1, active job A (TsNs=1000) holds slot while job B (TsNs=1000, denied!)
+	// is blocked waiting in AddSyncJob. When A completes, watermark MUST NOT advance to 1000!
+	aStarted := make(chan struct{})
+	releaseA := make(chan struct{})
+	bTried := make(chan struct{})
+	var bOnce sync.Once
+	var allowB atomic.Bool
+	bDone := make(chan struct{})
+	var bDoneOnce sync.Once
+
+	proc := NewMetadataProcessor(func(resp *filer_pb.SubscribeMetadataResponse) error {
+		switch resp.EventNotification.NewEntry.Name {
+		case "a":
+			close(aStarted)
+			<-releaseA
+			return nil
+		case "b":
+			bOnce.Do(func() { close(bTried) })
+			if !allowB.Load() {
+				return fmt.Errorf("denied: %w", util_http.ErrLicenseDenied)
+			}
+			bDoneOnce.Do(func() { close(bDone) })
+			return nil
+		}
+		return nil
+	}, 1, 500)
+	defer proc.Close()
+
+	mkEv := func(name string, ts int64) *filer_pb.SubscribeMetadataResponse {
+		return &filer_pb.SubscribeMetadataResponse{
+			Directory: "/d", TsNs: ts,
+			EventNotification: &filer_pb.EventNotification{NewParentPath: "/d", NewEntry: &filer_pb.Entry{Name: name}},
+		}
+	}
+
+	proc.AddSyncJob(mkEv("a", 1000))
+	<-aStarted
+
+	bQueued := make(chan struct{})
+	go func() {
+		proc.AddSyncJob(mkEv("b", 1000))
+		close(bQueued)
+	}()
+	// Wait until job B is registered in pendingJobs before releasing A.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		proc.activeJobsLock.Lock()
+		nPend := len(proc.pendingJobs)
+		proc.activeJobsLock.Unlock()
+		if nPend == 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseA)
+	<-bQueued
+	<-bTried
+	time.Sleep(25 * time.Millisecond)
+
+	if wm := proc.processedTsWatermark.Load(); wm >= 1000 {
+		t.Fatalf("P1 #11 regression: watermark advanced to %d while pending denied job 'b' (TsNs=1000) had not completed", wm)
+	}
+	allowB.Store(true)
+	<-bDone
+
+	// P2 #7: resolveFilerCatTarget preserves symlinks to regular files & /dev/null.
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "real.bin")
+	if err := os.WriteFile(realFile, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	symToFile := filepath.Join(dir, "link-file")
+	if err := os.Symlink(realFile, symToFile); err != nil {
+		t.Fatal(err)
+	}
+	gotTarget, useTemp := resolveFilerCatTarget(symToFile)
+	evalReal, _ := filepath.EvalSymlinks(realFile)
+	if !useTemp || gotTarget != evalReal {
+		t.Fatalf("P2 #7 regression: resolveFilerCatTarget(symlink->file) = (%q, %v), want (%q, true)", gotTarget, useTemp, evalReal)
+	}
+	symToNull := filepath.Join(dir, "link-null")
+	if err := os.Symlink(os.DevNull, symToNull); err != nil {
+		t.Fatal(err)
+	}
+	if _, useTempNull := resolveFilerCatTarget(symToNull); useTempNull {
+		t.Fatal("P2 #7 regression: resolveFilerCatTarget(symlink->/dev/null) returned useTemp=true")
+	}
+
+	// P3 #11a: Remote gateway non-canonical mount paths ("/prefix//" vs "/prefix/.") recognized as same destination.
+	const storeType = "mem-combo-canon-test"
+	memClient := &memRemoteStorageClient{objects: map[string][]byte{}}
+	remote_storage.RemoteStorageClientMakers[storeType] = &memRemoteStorageMaker{client: memClient}
+	defer delete(remote_storage.RemoteStorageClientMakers, storeType)
+
+	const canonicalKey = "rs2/shared-bkt/prefix/doc.txt"
+	memClient.objects[canonicalKey] = []byte("keep-me")
+	empty := ""
+	falseVal := false
+	opt := &RemoteGatewayOptions{
+		createBucketAt:           &empty,
+		createBucketRandomSuffix: &falseVal,
+		include:                  &empty,
+		exclude:                  &empty,
+		bucketsDir:               "/buckets",
+		mappings: &remote_pb.RemoteStorageMapping{
+			Mappings: map[string]*remote_pb.RemoteStorageLocation{
+				"/buckets/b1": {Name: "rs2", Bucket: "shared-bkt", Path: "/prefix//"},
+				"/buckets/b2": {Name: "rs2", Bucket: "shared-bkt", Path: "/prefix/."},
+			},
+		},
+		remoteConfs: map[string]*remote_pb.RemoteConf{
+			"rs2": {Name: "rs2", Type: storeType},
+		},
+	}
+	fn, err := opt.makeBucketedEventProcessor(&source.FilerSource{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fn(&filer_pb.SubscribeMetadataResponse{
+		Directory: "/buckets/b1",
+		EventNotification: &filer_pb.EventNotification{
+			OldEntry: &filer_pb.Entry{Name: "doc.txt", Attributes: &filer_pb.FuseAttributes{Mtime: 100}},
+			NewEntry: &filer_pb.Entry{
+				Name:        "doc.txt",
+				Attributes:  &filer_pb.FuseAttributes{Mtime: 100},
+				RemoteEntry: &filer_pb.RemoteEntry{StorageName: "rs2", RemoteMtime: 100},
+			},
+			NewParentPath: "/buckets/b2",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := memClient.objects[canonicalKey]; !ok {
+		t.Fatalf("P3 #11a regression: non-canonical same-dest rename deleted object %s; ops=%v", canonicalKey, memClient.ops)
 	}
 }

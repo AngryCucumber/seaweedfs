@@ -120,61 +120,113 @@ cass_rm_pid_if() {
 
 CASS_LOCK_HELD=0
 
-cass_write_lock_pid() {
-	local lock_dir=$1 tmp="$1/.pid.$$"
-	if echo "$$" >"$tmp" 2>/dev/null && mv -f "$tmp" "$lock_dir/pid" 2>/dev/null; then
+cass_write_dir_pid() {
+	local dir=$1 tmp="$1/.pid.$$"
+	if echo "$$" >"$tmp" 2>/dev/null && mv -f "$tmp" "$dir/pid" 2>/dev/null; then
 		return 0
 	fi
 	rm -f "$tmp" 2>/dev/null || true
 	return 1
 }
 
-cass_lock() {
-	local lock_dir="$CASSANDRA_HOME/bin/.cassandra.lock" reclaim_dir="$CASSANDRA_HOME/bin/.cassandra.lock.reclaim"
-	local holder grace="${LOCK_EMPTY_GRACE_SECONDS:-2}" waited=0
-	if mkdir "$lock_dir" 2>/dev/null; then
-		cass_write_lock_pid "$lock_dir" || true
-		CASS_LOCK_HELD=1
-		return 0
-	fi
-	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+cass_read_dir_pid_wait() {
+	local dir=$1 grace=$2 holder waited=0 max_ticks=$((grace * 10))
+	[ "$max_ticks" -ge 1 ] || max_ticks=1
+	holder=$(cat "$dir/pid" 2>/dev/null || true)
 	holder=$(cass_trim "$holder")
-	while [ -z "$holder" ] && [ -d "$lock_dir" ] && [ "$waited" -lt $((grace * 10)) ]; do
+	while [ -z "$holder" ] && [ -d "$dir" ] && [ "$waited" -lt "$max_ticks" ]; do
 		sleep 0.1
 		waited=$((waited + 1))
-		holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
+		holder=$(cat "$dir/pid" 2>/dev/null || true)
 		holder=$(cass_trim "$holder")
 	done
+	printf '%s' "$holder"
+}
+
+cass_release_dir_if_ours() {
+	local dir=$1 holder
+	holder=$(cat "$dir/pid" 2>/dev/null || true)
+	holder=$(cass_trim "$holder")
+	if [ "$holder" = "$$" ]; then
+		rm -f "$dir/pid" 2>/dev/null || true
+		rmdir "$dir" 2>/dev/null || true
+	fi
+}
+
+cass_acquire_reclaim() {
+	local reclaim_dir=$1 grace=$2 sweep_dir="${1}.sweep" rholder sholder
+	if mkdir "$reclaim_dir" 2>/dev/null; then
+		if cass_write_dir_pid "$reclaim_dir" && [ "$(cass_trim "$(cat "$reclaim_dir/pid" 2>/dev/null || true)")" = "$$" ]; then
+			return 0
+		fi
+		cass_release_dir_if_ours "$reclaim_dir"
+		return 1
+	fi
+	rholder=$(cass_read_dir_pid_wait "$reclaim_dir" "$grace")
+	if [ -n "$rholder" ] && cass_alive "$rholder"; then
+		return 1
+	fi
+	if ! mkdir "$sweep_dir" 2>/dev/null; then
+		sholder=$(cass_read_dir_pid_wait "$sweep_dir" "$grace")
+		if [ -n "$sholder" ] && cass_alive "$sholder"; then
+			return 1
+		fi
+		rm -rf "$sweep_dir" 2>/dev/null || true
+		mkdir "$sweep_dir" 2>/dev/null || return 1
+	fi
+	cass_write_dir_pid "$sweep_dir" || true
+	rholder=$(cass_read_dir_pid_wait "$reclaim_dir" "$grace")
+	if [ -z "$rholder" ] || ! cass_alive "$rholder"; then
+		rm -rf "$reclaim_dir" 2>/dev/null || true
+		if mkdir "$reclaim_dir" 2>/dev/null; then
+			if cass_write_dir_pid "$reclaim_dir" && [ "$(cass_trim "$(cat "$reclaim_dir/pid" 2>/dev/null || true)")" = "$$" ]; then
+				cass_release_dir_if_ours "$sweep_dir"
+				return 0
+			fi
+			cass_release_dir_if_ours "$reclaim_dir"
+		fi
+	fi
+	cass_release_dir_if_ours "$sweep_dir"
+	return 1
+}
+
+cass_lock() {
+	local lock_dir="$CASSANDRA_HOME/bin/.cassandra.lock" reclaim_dir="$CASSANDRA_HOME/bin/.cassandra.lock.reclaim"
+	local holder grace="${LOCK_EMPTY_GRACE_SECONDS:-2}"
+	if mkdir "$lock_dir" 2>/dev/null; then
+		if cass_write_dir_pid "$lock_dir" && [ "$(cass_trim "$(cat "$lock_dir/pid" 2>/dev/null || true)")" = "$$" ]; then
+			CASS_LOCK_HELD=1
+			return 0
+		fi
+		cass_release_dir_if_ours "$lock_dir"
+	fi
+	holder=$(cass_read_dir_pid_wait "$lock_dir" "$grace")
 	if [ -n "$holder" ] && cass_alive "$holder"; then
 		cass_err "另一个启停操作正在进行（锁目录 ${lock_dir}，pid ${holder}）"
 		return 1
 	fi
-	if mkdir "$reclaim_dir" 2>/dev/null; then
-		holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
-		holder=$(cass_trim "$holder")
-		if [ -z "$holder" ] || ! cass_alive "$holder"; then
+	if cass_acquire_reclaim "$reclaim_dir" "$grace"; then
+		holder=$(cass_read_dir_pid_wait "$lock_dir" "$grace")
+		if [ "$(cass_trim "$(cat "$reclaim_dir/pid" 2>/dev/null || true)")" = "$$" ] && { [ -z "$holder" ] || ! cass_alive "$holder"; }; then
 			rm -rf "$lock_dir"
 			if mkdir "$lock_dir" 2>/dev/null; then
-				cass_write_lock_pid "$lock_dir" || true
-				CASS_LOCK_HELD=1
-				rmdir "$reclaim_dir" 2>/dev/null || true
-				return 0
+				if cass_write_dir_pid "$lock_dir" && [ "$(cass_trim "$(cat "$lock_dir/pid" 2>/dev/null || true)")" = "$$" ]; then
+					CASS_LOCK_HELD=1
+					cass_release_dir_if_ours "$reclaim_dir"
+					return 0
+				fi
+				cass_release_dir_if_ours "$lock_dir"
 			fi
 		fi
-		rmdir "$reclaim_dir" 2>/dev/null || true
+		cass_release_dir_if_ours "$reclaim_dir"
 	fi
 	cass_err "另一个启停操作正在进行（锁目录 ${lock_dir}）"
 	return 1
 }
 
 cass_unlock() {
-	local lock_dir="$CASSANDRA_HOME/bin/.cassandra.lock" holder
+	local lock_dir="$CASSANDRA_HOME/bin/.cassandra.lock"
 	[ "${CASS_LOCK_HELD:-0}" = 1 ] || return 0
 	CASS_LOCK_HELD=0
-	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
-	holder=$(cass_trim "$holder")
-	if [ "$holder" = "$$" ]; then
-		rm -f "$lock_dir/pid" 2>/dev/null || true
-		rmdir "$lock_dir" 2>/dev/null || true
-	fi
+	cass_release_dir_if_ours "$lock_dir"
 }

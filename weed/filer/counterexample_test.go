@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -126,6 +128,17 @@ func TestRegression_P0_CanRenameBlocksRootAndNormalizesDirBucketsPath(t *testing
 	}
 	if err := empty.CanRename(util.FullPath("/dir1"), util.FullPath("/dir2"), "file.txt"); err != nil {
 		t.Fatalf("CanRename with empty DirBucketsPath unexpectedly blocked normal rename: %v", err)
+	}
+
+	// P2 #10: CanRenameEntry must catch path separators / ".." inside newName.
+	if err := f.CanRenameEntry(util.FullPath("/data"), "a.txt", util.FullPath("/buckets"), "prod/a.txt"); err == nil {
+		t.Fatal("P2 #10 regression: CanRenameEntry allowed cross-collection move via newName=prod/a.txt")
+	}
+	if err := f.CanRenameEntry(util.FullPath("/data"), "dir", util.FullPath("/"), "data/dir/sub"); err == nil {
+		t.Fatal("P2 #10 regression: CanRenameEntry allowed self-subdir move via newName=data/dir/sub")
+	}
+	if err := f.CanRenameEntry(util.FullPath("/data"), "a.txt", util.FullPath("/"), ""); err == nil {
+		t.Fatal("P2 #10 regression: CanRenameEntry allowed moving onto root directory")
 	}
 }
 
@@ -371,4 +384,297 @@ func (c *staticLookupFilerGRPC) LookupVolume(context.Context, *filer_pb.LookupVo
 	return &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{
 		"1": {Locations: []*filer_pb.Location{{Url: c.volHost, PublicUrl: c.volHost}}},
 	}}, nil
+}
+
+type comboHookSubPeer struct {
+	filer_pb.UnimplementedSeaweedFilerServer
+	mu      sync.Mutex
+	sig     int32
+	sinceNs []int64
+	fn      func(attempt int, req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error
+}
+
+func (p *comboHookSubPeer) GetFilerConfiguration(context.Context, *filer_pb.GetFilerConfigurationRequest) (*filer_pb.GetFilerConfigurationResponse, error) {
+	return &filer_pb.GetFilerConfigurationResponse{Signature: p.sig}, nil
+}
+
+func (p *comboHookSubPeer) SubscribeLocalMetadata(req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+	p.mu.Lock()
+	p.sinceNs = append(p.sinceNs, req.SinceNs)
+	attempt := len(p.sinceNs)
+	p.mu.Unlock()
+	return p.fn(attempt, req, stream)
+}
+
+func (p *comboHookSubPeer) waitAttempts(t *testing.T, want int) []int64 {
+	t.Helper()
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		got := append([]int64(nil), p.sinceNs...)
+		p.mu.Unlock()
+		if len(got) >= want {
+			return got
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d subscribe attempts", want)
+	return nil
+}
+
+func startComboHookSubPeer(t *testing.T, sig int32, fn func(attempt int, req *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error) (*comboHookSubPeer, pb.ServerAddress) {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &comboHookSubPeer{sig: sig, fn: fn}
+	srv := grpc.NewServer()
+	filer_pb.RegisterSeaweedFilerServer(srv, p)
+	go srv.Serve(lis)
+	t.Cleanup(srv.Stop)
+	port := lis.Addr().(*net.TCPAddr).Port
+	return p, pb.NewServerAddress("127.0.0.1", port-10000, port)
+}
+
+type comboMultiHostFilerClient struct {
+	hosts []string
+}
+
+func (c *comboMultiHostFilerClient) WithFilerClient(_ bool, fn func(filer_pb.SeaweedFilerClient) error) error {
+	return fn(&comboMultiHostFilerGRPC{hosts: c.hosts})
+}
+func (c *comboMultiHostFilerClient) AdjustedUrl(loc *filer_pb.Location) string { return loc.Url }
+func (c *comboMultiHostFilerClient) GetDataCenter() string                     { return "" }
+
+type comboMultiHostFilerGRPC struct {
+	filer_pb.SeaweedFilerClient
+	hosts []string
+}
+
+func (c *comboMultiHostFilerGRPC) LookupVolume(context.Context, *filer_pb.LookupVolumeRequest, ...grpc.CallOption) (*filer_pb.LookupVolumeResponse, error) {
+	locs := make([]*filer_pb.Location, 0, len(c.hosts))
+	for _, h := range c.hosts {
+		locs = append(locs, &filer_pb.Location{Url: h, PublicUrl: h})
+	}
+	return &filer_pb.LookupVolumeResponse{LocationsMap: map[string]*filer_pb.Locations{"1": {Locations: locs}}}, nil
+}
+
+type failWriteWriter struct {
+	failErr error
+}
+
+func (w *failWriteWriter) Write([]byte) (int, error) { return 0, w.failErr }
+
+type staticLookupFn wdclient.LookupFileIdFunctionType
+
+func (f staticLookupFn) GetLookupFileIdFunction() wdclient.LookupFileIdFunctionType {
+	return wdclient.LookupFileIdFunctionType(f)
+}
+
+// TestComboRegression_FilerMetaAggregatorBootstrapAndStream covers:
+//   - P1 #8: Persisted KV offset must never clobber ErrContentHidden rollback (pre-seeded or fresh store)
+//   - P2 #13: Empty pruned earliest day dir must not bypass checkBootstrapLogCoverage
+//   - P1 #10: ChunkStreamReader.prepareBufferFor must not lose ErrLicenseDenied on concurrent/out-of-order ReadAt
+//   - P3 #16: ChunkStreamReader.Read(nil) on denied manifest returns initErr
+//   - P2 #6: ChunkStreamReader fails over from corrupt-gzip replica 1 to healthy replica 2
+//   - P1 #12: StreamContent/retriedStreamFetchChunkData must return writer.Write ENOSPC errors
+func TestComboRegression_FilerMetaAggregatorBootstrapAndStream(t *testing.T) {
+	makeEvent := func(ts int64, name string, hidden bool) *filer_pb.SubscribeMetadataResponse {
+		e := &filer_pb.Entry{Name: name, Attributes: &filer_pb.FuseAttributes{FileMode: 0644, FileSize: 4}}
+		if hidden {
+			e.ContentHidden = true
+		} else {
+			e.Content = []byte("data")
+		}
+		return &filer_pb.SubscribeMetadataResponse{
+			Directory: "/d", TsNs: ts,
+			EventNotification: &filer_pb.EventNotification{NewParentPath: "/d", NewEntry: e},
+		}
+	}
+
+	// P1 #8a: Pre-seeded KV=1000, mid-stream KV=2000, out-of-order hidden event at 1001 -> rolls back to 1000.
+	t.Run("MetaAggregatorPersistedOffsetRollbackToPrev", func(t *testing.T) {
+		store := &leveldb.LevelDBStore{}
+		if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Shutdown()
+		f := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), "127.0.0.1:8889", "", "", "", "", 0, nil)
+		f.SetStore(store)
+		const peerSig int32 = 888881
+		key := filer.GetPeerMetaOffsetKey(peerSig)
+		putOff := func(v uint64) {
+			b := make([]byte, 8)
+			util.Uint64toBytes(b, v)
+			_ = f.Store.KvPut(context.Background(), key, b)
+		}
+		putOff(1000)
+
+		peer, addr := startComboHookSubPeer(t, peerSig, func(attempt int, _ *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+			if attempt == 1 {
+				_ = stream.Send(makeEvent(2000, "ok.txt", false))
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := f.FindEntry(context.Background(), "/d/ok.txt"); err == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				putOff(2000)
+				_ = stream.Send(makeEvent(1001, "hid.txt", true))
+			}
+			<-stream.Context().Done()
+			return nil
+		})
+		ma := filer.NewMetaAggregator(f, "127.0.0.1:8889", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: true}, time.Unix(0, 1000))
+		defer ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: false}, time.Unix(0, 1000))
+		since := peer.waitAttempts(t, 2)
+		if since[1] != 1000 {
+			t.Fatalf("P1 #8a regression: reconnect SinceNs=%d, want 1000", since[1])
+		}
+	})
+
+	// P1 #8b: Fresh store (no initial KV key), mid-stream KV=2000, same-ns hidden at 2000 -> rolls back to 1999.
+	t.Run("MetaAggregatorFreshStoreRollbackPersisted", func(t *testing.T) {
+		store := &leveldb.LevelDBStore{}
+		if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Shutdown()
+		f := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), "127.0.0.1:8889", "", "", "", "", 0, nil)
+		f.SetStore(store)
+		const peerSig int32 = 888882
+		key := filer.GetPeerMetaOffsetKey(peerSig)
+
+		peer, addr := startComboHookSubPeer(t, peerSig, func(attempt int, _ *filer_pb.SubscribeMetadataRequest, stream filer_pb.SeaweedFiler_SubscribeLocalMetadataServer) error {
+			if attempt == 1 {
+				_ = stream.Send(makeEvent(2000, "ok2.txt", false))
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := f.FindEntry(context.Background(), "/d/ok2.txt"); err == nil {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				b := make([]byte, 8)
+				util.Uint64toBytes(b, 2000)
+				_ = f.Store.KvPut(context.Background(), key, b)
+				_ = stream.Send(makeEvent(2000, "same_ns_hid.txt", true))
+			}
+			<-stream.Context().Done()
+			return nil
+		})
+		ma := filer.NewMetaAggregator(f, "127.0.0.1:8889", grpc.WithTransportCredentials(insecure.NewCredentials()))
+		ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: true}, time.Unix(0, 1000))
+		defer ma.OnPeerUpdate(&master_pb.ClusterNodeUpdate{Address: string(addr), IsAdd: false}, time.Unix(0, 1000))
+		since := peer.waitAttempts(t, 2)
+		if since[1] != 1999 {
+			t.Fatalf("P1 #8b regression: reconnect SinceNs=%d, want 1999", since[1])
+		}
+	})
+
+	// P2 #13: Empty pruned earliest day dir must not mask missing logs.
+	t.Run("BootstrapEmptyPrunedDayDirRejected", func(t *testing.T) {
+		peer, addr := startBootstrapPeer(t)
+		peer.mu.Lock()
+		peer.logDays = []string{"2026-12-08", "2026-12-09"}
+		peer.logFiles = map[string][]string{
+			"2026-12-08": {},
+			"2026-12-09": {"00-00.1234abcd"},
+		}
+		peer.mu.Unlock()
+		store := &leveldb.LevelDBStore{}
+		if err := store.Initialize(testStoreDir(t.TempDir()), ""); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Shutdown()
+		f := filer.NewFiler(pb.ServerDiscovery{}, grpc.WithTransportCredentials(insecure.NewCredentials()), "127.0.0.1:8889", "", "", "", "", 0, nil)
+		f.SetStore(store)
+		cut := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+		if err := f.MaybeBootstrapFromOnePeer(context.Background(), "127.0.0.1:8889", []*master_pb.ClusterNodeUpdate{{Address: string(addr)}}, cut); err == nil {
+			t.Fatal("P2 #13 regression: empty pruned earliest day dir bypassed bootstrap log coverage check")
+		}
+	})
+
+	// P1 #10 & P3 #16: ChunkStreamReader ReadAt after chunk-2 ErrLicenseDenied + Read(nil) on denied manifest.
+	t.Run("ChunkStreamReaderReadAtDeniedAndReadNil", func(t *testing.T) {
+		util_http.InitGlobalHttpClient()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/1,01" {
+				_, _ = w.Write([]byte("AAAA"))
+				return
+			}
+			w.Header().Set(license.ReasonHeader, string(license.ReasonExpired))
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer srv.Close()
+		fc := &staticLookupFilerClient{volHost: srv.URL[len("http://"):]}
+
+		// ReadAt on chunk 2 fails with ErrLicenseDenied -> subsequent ReadAt on chunk 1 MUST succeed (not io.EOF)!
+		r := filer.NewChunkStreamReader(fc, []*filer_pb.FileChunk{
+			{FileId: "1,01", Offset: 0, Size: 4},
+			{FileId: "1,02", Offset: 4, Size: 4},
+		})
+		buf := make([]byte, 4)
+		if _, err := r.ReadAt(buf, 4); !errors.Is(err, util_http.ErrLicenseDenied) {
+			t.Fatalf("ReadAt chunk 2 err=%v, want ErrLicenseDenied", err)
+		}
+		n, err := r.ReadAt(buf, 0)
+		if err != nil || n != 4 || string(buf) != "AAAA" {
+			t.Fatalf("P1 #10 regression: ReadAt chunk 1 after chunk 2 denial returned (%d, %q, %v)", n, string(buf), err)
+		}
+		// Repeat chunk 2 ReadAt -> must STILL return ErrLicenseDenied!
+		if _, err := r.ReadAt(buf, 4); !errors.Is(err, util_http.ErrLicenseDenied) {
+			t.Fatalf("P1 #10 regression: second ReadAt chunk 2 returned %v, want ErrLicenseDenied", err)
+		}
+
+		// P3 #16: Read(nil) on denied manifest must return initErr.
+		rm := filer.NewChunkStreamReader(fc, []*filer_pb.FileChunk{{FileId: "1,02", Offset: 0, Size: 10, IsChunkManifest: true}})
+		if _, err := rm.Read(nil); !errors.Is(err, util_http.ErrLicenseDenied) {
+			t.Fatalf("P3 #16 regression: Read(nil) on denied manifest returned %v, want ErrLicenseDenied", err)
+		}
+	})
+
+	// P2 #6 & P1 #12: ChunkStreamReader gzip failover + StreamContent ENOSPC write error preservation.
+	t.Run("GzipReplicaFailoverAndStreamContentWriteErr", func(t *testing.T) {
+		util_http.InitGlobalHttpClient()
+		payload := bytes.Repeat([]byte("G"), 80*1024)
+		var gzBuf bytes.Buffer
+		zw := gzip.NewWriter(&gzBuf)
+		_, _ = zw.Write(payload)
+		_ = zw.Close()
+		goodGz := gzBuf.Bytes()
+		badGz := append([]byte(nil), goodGz...)
+		badGz[len(badGz)-1] ^= 0xFF
+
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(badGz)
+		}))
+		defer badSrv.Close()
+		goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Encoding", "gzip")
+			_, _ = w.Write(goodGz)
+		}))
+		defer goodSrv.Close()
+
+		fc := &comboMultiHostFilerClient{hosts: []string{badSrv.URL[len("http://"):], goodSrv.URL[len("http://"):]}}
+		r := filer.NewChunkStreamReader(fc, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: uint64(len(payload)), IsCompressed: true}})
+		got, err := io.ReadAll(r)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("P2 #6 regression: ChunkStreamReader failed to fail over from corrupt-gzip replica 1 to replica 2: len=%d err=%v", len(got), err)
+		}
+
+		// P1 #12: StreamContent must return writer.Write ENOSPC error!
+		enospc := errors.New("ENOSPC")
+		lookupFn := staticLookupFn(func(string) ([]string, error) {
+			return []string{goodSrv.URL + "/1,01"}, nil
+		})
+		err = filer.StreamContent(lookupFn, &failWriteWriter{failErr: enospc}, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: uint64(len(payload)), IsCompressed: true}}, 0, int64(len(payload)))
+		if !errors.Is(err, enospc) {
+			t.Fatalf("P1 #12 regression: StreamContent swallowed writer.Write error: got %v, want %v", err, enospc)
+		}
+	})
 }

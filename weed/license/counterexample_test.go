@@ -1,10 +1,13 @@
 package license
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1001,8 +1004,8 @@ func TestRegression_P2_LicenseEdgeCases(t *testing.T) {
 	if err := c.m("m1").ReleaseNode("ghost:8080"); err != nil {
 		t.Fatal(err)
 	}
-	// Advance m1's ledger snapshot to empty entries at a higher LedgerVersion.
-	_ = c.m("m1").Ledger()
+	// Persist the released empty ledger on m1 before pushing to recovered m2.
+	c.m("m1").persistOrLog()
 	c.setDown(false, "m2")
 	c.m("m1").mu.Lock()
 	c.m("m1").lastPush = time.Time{}
@@ -1028,5 +1031,520 @@ func TestRegression_P2_LicenseEdgeCases(t *testing.T) {
 	stBad.ClusterID = ""
 	if _, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: term}, stBad); err == nil {
 		t.Fatal("P2 regression: ApplySync accepted empty ClusterID with non-empty Newest")
+	}
+}
+
+func comboSignWithKey(key ed25519.PrivateKey, kid string, claims map[string]interface{}) []byte {
+	hdr, _ := json.Marshal(map[string]string{"alg": "Ed25519", "typ": certificateType, "kid": kid})
+	pay, _ := json.Marshal(claims)
+	input := b64(hdr) + "." + b64(pay)
+	return []byte(input + "." + b64(ed25519.Sign(key, []byte(input))))
+}
+
+func comboSetupMigratedCluster(t *testing.T, clockJump bool, voters ...string) (*fakeCluster, int64, ed25519.PrivateKey, string) {
+	t.Helper()
+	c := newFakeCluster(t, voters...)
+	c.startAll()
+	c.elect(voters[0])
+	baseNow := c.now.Load()
+
+	if _, err := c.m(voters[0]).Import(certRaw(t, 5, func(cl map[string]interface{}) {
+		cl["issued_at"] = baseNow - 60
+		cl["not_before"] = baseNow - 60
+		cl["expires_at"] = t2027
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 5, "max_volume_servers": 10, "max_filers": 2}
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if clockJump {
+		c.now.Store(baseNow + 86400)
+		for _, id := range voters {
+			c.m(id).refreshClock(c.now.Load())
+			c.m(id).persistOrLog()
+		}
+		c.now.Store(baseNow)
+	} else {
+		for _, id := range voters {
+			c.m(id).refreshClock(baseNow)
+			c.m(id).persistOrLog()
+		}
+	}
+
+	newKey := ed25519.NewKeyFromSeed([]byte("combo-audit-rotated-trust-root-1"))
+	newKid := "combo-rotated-2026"
+	newTrust, err := NewTrustStore(nil, trustManifestFor(newKid, newKey.Public().(ed25519.PublicKey)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.trust = newTrust
+	c.startAll()
+	return c, baseNow, newKey, newKid
+}
+
+func comboNewTrustCert(key ed25519.PrivateKey, kid string, seq, issuedAt, notBefore int64) []byte {
+	cl := baseClaims()
+	cl["sequence"] = seq
+	cl["issued_at"] = issuedAt
+	cl["not_before"] = notBefore
+	cl["expires_at"] = t2027
+	cl["limits"] = map[string]interface{}{"max_master_nodes": 5, "max_volume_servers": 10, "max_filers": 2}
+	return comboSignWithKey(key, kid, cl)
+}
+
+// TestComboRegression_LicenseTrustMigrationReconcileAndPeerKept covers:
+//   - P0 #1: self-kept leader winning election after trust migration must not get
+//     stuck in CLOCK_SUSPECT or poison cluster RepairSeq from old kept cert
+//   - P0 #2a: mergeParsed ignores unverified empty-cert peer RepairSeq
+//   - P0 #2b: ApplySync ignores unverified empty-cert leader RepairSeq
+func TestComboRegression_LicenseTrustMigrationReconcileAndPeerKept(t *testing.T) {
+	t.Run("SelfKeptLeaderRecoversFromClockSuspect", func(t *testing.T) {
+		c, baseNow, newKey, newKid := comboSetupMigratedCluster(t, true, "m1", "m2", "m3")
+		c.elect("m1")
+		c.setDown(true, "m2")
+		seq1 := comboNewTrustCert(newKey, newKid, 1, baseNow-10, baseNow-10)
+		if _, err := c.m("m1").Import(seq1); err != nil {
+			t.Fatalf("import seq1: %v", err)
+		}
+		c.setDown(false, "m2")
+		c.elect("m2")
+		st2 := c.m("m2").Status()
+		if st2.Status != ReasonValid || st2.RepairSeq != 1 {
+			t.Fatalf("self-kept leader stuck: status=%s rseq=%d clock=%+v", st2.Status, st2.RepairSeq, c.m("m2").State().Clock)
+		}
+	})
+
+	t.Run("SelfKeptLeaderDoesNotPoisonRepairSeq", func(t *testing.T) {
+		c, baseNow, newKey, newKid := comboSetupMigratedCluster(t, false, "m1", "m2", "m3")
+		c.elect("m1")
+		c.setDown(true, "m2")
+		seq1 := comboNewTrustCert(newKey, newKid, 1, baseNow-10, baseNow-10)
+		if _, err := c.m("m1").Import(seq1); err != nil {
+			t.Fatalf("import seq1: %v", err)
+		}
+		c.setDown(false, "m2")
+		c.elect("m2")
+		for _, id := range []string{"m1", "m2", "m3"} {
+			if rseq := c.m(id).State().Clock.RepairSeq; rseq != 1 {
+				t.Fatalf("%s has seq=1 but RepairSeq=%d (want 1)", id, rseq)
+			}
+		}
+		// Subsequent rollback must be repairable by seq 2.
+		c.now.Store(baseNow + 86400)
+		for _, id := range []string{"m1", "m2", "m3"} {
+			c.m(id).refreshClock(c.now.Load())
+		}
+		c.now.Store(baseNow + 100)
+		for _, id := range []string{"m1", "m2", "m3"} {
+			c.m(id).refreshClock(c.now.Load())
+		}
+		seq2 := comboNewTrustCert(newKey, newKid, 2, baseNow+50, baseNow+50)
+		if _, err := c.m("m2").Import(seq2); err != nil {
+			t.Fatalf("import seq2: %v", err)
+		}
+		for _, id := range []string{"m1", "m2", "m3"} {
+			if got := c.m(id).Status().Status; got != ReasonValid {
+				t.Fatalf("seq 2 failed to repair %s: status=%s", id, got)
+			}
+		}
+	})
+
+	t.Run("MergeParsedIgnoresPeerKeptRepairSeq", func(t *testing.T) {
+		c, baseNow, newKey, newKid := comboSetupMigratedCluster(t, false, "m1", "m2", "m3")
+		c.elect("m1")
+		c.setDown(true, "m3")
+		if _, err := c.m("m1").Import(comboNewTrustCert(newKey, newKid, 1, baseNow-10, baseNow-10)); err != nil {
+			t.Fatalf("import seq1: %v", err)
+		}
+		c.setDown(false, "m3")
+		c.elect("m2")
+		for _, id := range []string{"m1", "m2", "m3"} {
+			if rseq := c.m(id).State().Clock.RepairSeq; rseq != 1 {
+				t.Fatalf("%s poisoned with RepairSeq=%d (want 1)", id, rseq)
+			}
+		}
+	})
+
+	t.Run("ApplySyncIgnoresEmptyCertLeaderRepairSeq", func(t *testing.T) {
+		c, baseNow, newKey, newKid := comboSetupMigratedCluster(t, false, "m1", "m2")
+		seq1 := comboNewTrustCert(newKey, newKid, 1, baseNow-10, baseNow-10)
+		licFile := filepath.Join(t.TempDir(), "seq1.jws")
+		if err := os.WriteFile(licFile, seq1, 0600); err != nil {
+			t.Fatal(err)
+		}
+		c.start("m2", func(opt *ManagerOption) { opt.LicenseFile = licFile })
+		c.mu.Lock()
+		c.leader, c.term = "m1", 1
+		c.mu.Unlock()
+		if _, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: 1}, c.m("m1").State()); err != nil {
+			t.Fatalf("ApplySync: %v", err)
+		}
+		if rseq := c.m("m2").State().Clock.RepairSeq; rseq != 1 {
+			t.Fatalf("m2 RepairSeq poisoned to %d (want 1)", rseq)
+		}
+	})
+}
+
+// TestComboRegression_UnreconciledDisconnectNodeDoesNotForgeLedgerVersion covers P0 #3:
+// An unreconciled new leader processing a stale DisconnectNode must not mutate its
+// synced ledger copy or forge a colliding LedgerVersion in the previous leader's term.
+func TestComboRegression_UnreconciledDisconnectNodeDoesNotForgeLedgerVersion(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2", "m3")
+	c.startAll()
+	term1 := c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.m("m1").AdmitNode(NodeVolumeServer, "v1:8080", "i1"); err != nil {
+		t.Fatal(err)
+	}
+	c.m("m1").mu.Lock()
+	c.m("m1").lastLedgerSend = time.Time{}
+	c.m("m1").mu.Unlock()
+	c.m("m1").replicateLedger(term1)
+	waitFor(t, "m2 gets v1", func() bool { return len(c.m("m2").Ledger().Entries) == 1 })
+
+	term2 := c.elect("m2")
+	if err := c.m("m2").AdmitNode(NodeVolumeServer, "v1:8080", "i1"); err != nil {
+		t.Fatal(err)
+	}
+	c.m("m2").mu.Lock()
+	c.m("m2").lastLedgerSend = time.Time{}
+	c.m("m2").mu.Unlock()
+	c.m("m2").replicateLedger(term2)
+	waitFor(t, "m1 gets {2,2}", func() bool {
+		c.m("m2").mu.Lock()
+		sending := c.m("m2").ledgerSending
+		c.m("m2").mu.Unlock()
+		return !sending && c.m("m1").Ledger().LedgerVersion == (LedgerVersion{Term: 2, Revision: 2})
+	})
+
+	c.setDown(true, "m1")
+	if err := c.m("m2").AdmitNode(NodeVolumeServer, "v2:8080", "i2"); err != nil {
+		t.Fatal(err)
+	}
+	c.m("m2").mu.Lock()
+	c.m("m2").lastLedgerSend = time.Time{}
+	c.m("m2").mu.Unlock()
+	c.m("m2").replicateLedger(term2)
+	waitFor(t, "m3 gets {2,3}", func() bool {
+		c.m("m2").mu.Lock()
+		sending := c.m("m2").ledgerSending
+		c.m("m2").mu.Unlock()
+		return !sending && c.m("m3").Ledger().LedgerVersion == (LedgerVersion{Term: 2, Revision: 3}) && len(c.m("m3").Ledger().Entries) == 2
+	})
+
+	// m1 becomes leader in term 3 (unreconciled), receives stale DisconnectNode(v1),
+	// then reconciles and must retain v2:8080 without forging {2,3}.
+	c.setDown(false, "m1")
+	c.mu.Lock()
+	c.leader, c.term = "m1", term2+1
+	term3 := c.term
+	c.mu.Unlock()
+
+	c.m("m1").DisconnectNode(NodeVolumeServer, "v1:8080")
+	if got := c.m("m1").Ledger().LedgerVersion; got != (LedgerVersion{Term: 2, Revision: 2}) {
+		t.Fatalf("unreconciled DisconnectNode bumped LedgerVersion to %+v", got)
+	}
+
+	c.m("m1").reconcile(term3)
+	hasV2 := false
+	for _, e := range c.m("m1").Ledger().Entries {
+		if e.Address == "v2:8080" {
+			hasV2 = true
+		}
+	}
+	if !hasV2 {
+		t.Fatalf("m1 dropped committed v2:8080 during reconcile: %+v", c.m("m1").Ledger().Entries)
+	}
+}
+
+// TestComboRegression_PostWriteFileAbortsInvalidateDiskRev covers P1 #4:
+// Stepping down or losing sender validity after writeFile in Import, ApplySync,
+// and ApplyLedgerSync invalidates diskRev so subsequent syncs rewrite disk and
+// restarts never resurrect aborted state.
+func TestComboRegression_PostWriteFileAbortsInvalidateDiskRev(t *testing.T) {
+	t.Run("Import", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		origWrite := writeState
+		var fired atomic.Bool
+		writeState = func(p string, s *stateFile) error {
+			err := origWrite(p, s)
+			if fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				c.leader, c.term = "m2", 2
+				c.mu.Unlock()
+			}
+			return err
+		}
+		defer func() { writeState = origWrite }()
+		_, err := c.m("m1").Import(certRaw(t, 2, withLimits(3, 10, 2)))
+		wantCode(t, err, CodeNotLeader)
+		if _, err := c.m("m1").ApplySync(LeaderInfo{Address: "m2", Term: 2}, c.m("m2").State()); err != nil {
+			t.Fatal(err)
+		}
+		c.start("m1", nil)
+		if got := newestSeq(c.m("m1")); got != 1 {
+			t.Fatalf("restarted m1 resurrected rejected seq %d (want 1)", got)
+		}
+	})
+
+	t.Run("ApplySync", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		stSeq2 := c.m("m1").State()
+		stSeq2.Newest = string(certRaw(t, 2, withLimits(3, 10, 2)))
+		origWrite := writeState
+		var fired atomic.Bool
+		writeState = func(p string, s *stateFile) error {
+			err := origWrite(p, s)
+			if fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				c.leader, c.term = "m3", 2
+				c.mu.Unlock()
+			}
+			return err
+		}
+		defer func() { writeState = origWrite }()
+		_, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: 1}, stSeq2)
+		wantCode(t, err, CodeNotLeader)
+		if _, err := c.m("m2").ApplySync(LeaderInfo{Address: "m3", Term: 2}, c.m("m3").State()); err != nil {
+			t.Fatal(err)
+		}
+		c.start("m2", nil)
+		if got := newestSeq(c.m("m2")); got != 1 {
+			t.Fatalf("restarted m2 resurrected rejected seq %d (want 1)", got)
+		}
+	})
+
+	t.Run("ApplyLedgerSync", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		baseSnap := c.m("m2").Ledger()
+		badSnap := LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: 1, Revision: 9},
+			Entries:       []LedgerEntry{{Address: "ghost:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true}},
+		}
+		origWrite := writeState
+		var fired atomic.Bool
+		writeState = func(p string, s *stateFile) error {
+			err := origWrite(p, s)
+			if fired.CompareAndSwap(false, true) {
+				c.mu.Lock()
+				c.leader, c.term = "m3", 2
+				c.mu.Unlock()
+			}
+			return err
+		}
+		defer func() { writeState = origWrite }()
+		err := c.m("m2").ApplyLedgerSync(LeaderInfo{Address: "m1", Term: 1}, badSnap)
+		wantCode(t, err, CodeNotLeader)
+		if err := c.m("m2").ApplyLedgerSync(LeaderInfo{Address: "m3", Term: 2}, baseSnap); err != nil {
+			t.Fatal(err)
+		}
+		c.start("m2", nil)
+		if got := c.m("m2").Ledger(); got.LedgerVersion != baseSnap.LedgerVersion || len(got.Entries) != 0 {
+			t.Fatalf("restarted m2 resurrected rejected ledger %+v (want %+v)", got, baseSnap)
+		}
+	})
+}
+
+// TestComboRegression_MergeWithCertsMatchesPrevUnderNTPSkew covers P1 #5:
+// Follower with 2s NTP lag recovers from CLOCK_SUSPECT when repair cert seq 2
+// moved to Prev behind a future-issued renewal seq 3.
+func TestComboRegression_MergeWithCertsMatchesPrevUnderNTPSkew(t *testing.T) {
+	c := newFakeCluster(t, "m1", "m2")
+	var m2Lag atomic.Int64
+	c.start("m1", nil)
+	c.start("m2", func(opt *ManagerOption) {
+		opt.Now = func() time.Time { return time.Unix(c.now.Load()-m2Lag.Load(), 0) }
+	})
+	c.elect("m1")
+	baseNow := c.now.Load()
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	c.now.Store(baseNow + 86400)
+	c.m("m1").refreshClock(c.now.Load())
+	c.m("m2").refreshClock(c.now.Load())
+	c.now.Store(baseNow + 20)
+	m2Lag.Store(2)
+	c.m("m1").refreshClock(c.now.Load())
+	c.m("m2").refreshClock(c.now.Load() - m2Lag.Load())
+
+	c.setDown(true, "m2")
+	_, _ = c.m("m1").Import(certRaw(t, 2, func(cl map[string]interface{}) {
+		cl["issued_at"] = baseNow - 100
+		cl["not_before"] = baseNow - 100
+		cl["expires_at"] = t2027
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 10, "max_filers": 2}
+	}))
+	c.m("m1").refreshClock(c.now.Load())
+	_, _ = c.m("m1").Import(certRaw(t, 3, func(cl map[string]interface{}) {
+		cl["issued_at"] = baseNow + 3600
+		cl["not_before"] = baseNow + 3600
+		cl["expires_at"] = t2027
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 10, "max_filers": 2}
+	}))
+	c.m("m1").refreshClock(c.now.Load())
+
+	c.setDown(false, "m2")
+	if _, err := c.m("m2").ApplySync(LeaderInfo{Address: "m1", Term: c.term}, c.m("m1").State()); err != nil {
+		t.Fatalf("m2 ApplySync: %v", err)
+	}
+	if got := c.m("m2").Status().Status; got == ReasonClockSuspect {
+		t.Fatalf("m2 stuck in CLOCK_SUSPECT with repair cert in Prev: clock=%+v", c.m("m2").State().Clock)
+	}
+}
+
+// TestComboRegression_PushPendingDurabilityApplyLedgerTermNilRaft covers:
+//   - P2 #6: pushPending does not push unpersisted dirty ledger
+//   - P2 #7: ApplyLedgerSync enforces monotonic lastSyncTerm
+//   - P3 #8: Status/Metrics/Reconciling do not panic when Raft is nil
+func TestComboRegression_PushPendingDurabilityApplyLedgerTermNilRaft(t *testing.T) {
+	// P2 #6: pushPending skips unpersisted ledger mutation.
+	c := newFakeCluster(t, "m1", "m2")
+	c.startAll()
+	term := c.elect("m1")
+	if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.m("m1").AdmitNode(NodeVolumeServer, "unpersisted:8080", "iu"); err != nil {
+		t.Fatal(err)
+	}
+	c.m("m1").mu.Lock()
+	c.m("m1").lastPush = time.Time{}
+	m1DiskVer := c.m("m1").diskLedgerVer
+	c.m("m1").mu.Unlock()
+	c.m("m1").pushPending(term)
+	time.Sleep(40 * time.Millisecond)
+	if m2Snap := c.m("m2").Ledger(); m1DiskVer.Less(m2Snap.LedgerVersion) {
+		t.Fatalf("pushPending pushed unpersisted ledger %+v > disk %+v", m2Snap.LedgerVersion, m1DiskVer)
+	}
+
+	// P2 #7: ApplyLedgerSync rejects stale lower-term sync after higher-term ApplySync.
+	c2 := newFakeCluster(t, "m1", "m2", "m3")
+	c2.startAll()
+	c2.mu.Lock()
+	c2.leader, c2.term = "m2", 2
+	c2.mu.Unlock()
+	if _, err := c2.m("m3").ApplySync(LeaderInfo{Address: "m2", Term: 2}, State{ClusterID: testDeployment}); err != nil {
+		t.Fatal(err)
+	}
+	c2.mu.Lock()
+	c2.leader, c2.term = "m1", 1
+	c2.mu.Unlock()
+	if err := c2.m("m3").ApplyLedgerSync(LeaderInfo{Address: "m1", Term: 1}, LedgerSnapshot{
+		LedgerVersion: LedgerVersion{Term: 1, Revision: 1},
+		Entries:       []LedgerEntry{{Address: "stale:8080", Type: NodeVolumeServer, LastSeen: c2.now.Load(), Online: true}},
+	}); err == nil {
+		t.Fatal("ApplyLedgerSync accepted term-1 sync after term-2 ApplySync")
+	}
+
+	// P3 #8: nil Raft in Status/Metrics/Reconciling must not panic.
+	mNilRaft, err := NewManager(ManagerOption{Self: "m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = mNilRaft.Status()
+	_ = mNilRaft.Metrics()
+	_ = mNilRaft.Reconciling()
+
+	// Randomized multi-master + multi-node state machine under -race.
+	rng := rand.New(rand.NewPCG(20261218, 1))
+	c3 := newFakeCluster(t, "m1", "m2", "m3")
+	ids := []string{"m1", "m2", "m3"}
+	var skew [3]atomic.Int64
+	for idx, id := range ids {
+		i := idx
+		c3.start(id, func(opt *ManagerOption) {
+			opt.Now = func() time.Time { return time.Unix(c3.now.Load()+skew[i].Load(), 0) }
+		})
+	}
+	c3.elect("m1")
+	baseNow := c3.now.Load()
+	if _, err := c3.m("m1").Import(certRaw(t, 1, func(cl map[string]interface{}) {
+		cl["issued_at"] = baseNow - 100
+		cl["not_before"] = baseNow - 100
+		cl["expires_at"] = t2027
+		cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 4, "max_filers": 2}
+	})); err != nil {
+		t.Fatal(err)
+	}
+	nextSeq := int64(2)
+	maxSeq := make(map[string]int64)
+	for step := 0; step < 60; step++ {
+		switch rng.IntN(6) {
+		case 0:
+			for i := range skew {
+				skew[i].Store(int64(rng.IntN(5)) - 2)
+			}
+			c3.elect(ids[rng.IntN(3)])
+		case 1:
+			c3.mu.Lock()
+			ldr := c3.leader
+			c3.mu.Unlock()
+			now := c3.now.Load()
+			raw := certRaw(t, nextSeq, func(cl map[string]interface{}) {
+				cl["issued_at"] = now - 30
+				cl["not_before"] = now - 30
+				cl["expires_at"] = t2027
+				cl["limits"] = map[string]interface{}{"max_master_nodes": 3, "max_volume_servers": 4, "max_filers": 2}
+			})
+			if out, err := c3.m(ldr).Import(raw); err == nil && out.Accepted {
+				nextSeq++
+			}
+		case 2:
+			c3.mu.Lock()
+			ldr := c3.leader
+			c3.mu.Unlock()
+			_ = c3.m(ldr).AdmitNode(NodeVolumeServer, fmt.Sprintf("v%d:8080", rng.IntN(4)+1), "inst")
+		case 3:
+			c3.mu.Lock()
+			ldr := c3.leader
+			c3.mu.Unlock()
+			c3.m(ldr).DisconnectNode(NodeVolumeServer, fmt.Sprintf("v%d:8080", rng.IntN(4)+1))
+		case 4:
+			c3.now.Add(int64(rng.IntN(100) + 1))
+			for _, id := range ids {
+				c3.m(id).refreshClock(c3.m(id).now())
+			}
+		case 5:
+			c3.mu.Lock()
+			ldr, tm := c3.leader, c3.term
+			c3.mu.Unlock()
+			for _, id := range ids {
+				if id != ldr {
+					_, _ = c3.m(id).ApplySync(LeaderInfo{Address: ldr, Term: tm}, c3.m(ldr).State())
+					_ = c3.m(id).ApplyLedgerSync(LeaderInfo{Address: ldr, Term: tm}, c3.m(ldr).Ledger())
+				}
+			}
+		}
+		for _, id := range ids {
+			seq := newestSeq(c3.m(id))
+			if seq < maxSeq[id] {
+				t.Fatalf("step %d: %s seq regressed %d -> %d", step, id, maxSeq[id], seq)
+			}
+			maxSeq[id] = seq
+		}
+	}
+	c3.elect("m1")
+	want := c3.m("m1").State()
+	for _, id := range ids {
+		if !bytes.Equal([]byte(c3.m(id).State().Newest), []byte(want.Newest)) {
+			t.Fatalf("%s failed to converge certs with leader", id)
+		}
 	}
 }

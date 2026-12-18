@@ -111,7 +111,14 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 		return errorf(CodeNotLeader, "lost leadership during reconcile for term %d", term)
 	}
 	m.mu.Lock()
-	best := candidate{clusterID: m.clusterID, certs: m.certs, key: m.key, clock: m.clock}
+	// If this node only holds untrusted m.kept certificates (certs.Newest==nil),
+	// its RepairSeq belongs to the old trust root's sequence space and must not
+	// override or poison trusted migrated peers during reconcile.
+	bestClock := m.clock
+	if m.certs.Newest == nil {
+		bestClock.RepairSeq = 0
+	}
+	best := candidate{clusterID: m.clusterID, certs: m.certs, key: m.key, clock: bestClock}
 	bestLedger := m.snapshotLedgerLocked()
 	for _, p := range parsed {
 		mergeParsed(&best, p.peer, p.state, p.certs)
@@ -143,8 +150,8 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 	if clearKept {
 		nextClock.RepairSeq = 0
 	}
-	if best.clock.RepairSeq > nextClock.RepairSeq {
-		nextClock = nextClock.MergeWithCert(best.clock, best.certs.Newest, now)
+	if best.certs.Newest != nil && best.clock.RepairSeq > nextClock.RepairSeq {
+		nextClock = nextClock.MergeWithCerts(best.clock, best.certs, now)
 	} else if clearKept && best.certs.Newest != nil {
 		nextClock = nextClock.RepairOnImport(best.certs.Newest, now)
 	}
@@ -297,7 +304,12 @@ func mergeParsed(best *candidate, peer string, s State, certs Certs) {
 	if len(best.key) != InternalKeySize && len(s.InternalReadKey) == InternalKeySize && best.clusterID == s.ClusterID {
 		best.key = append([]byte(nil), s.InternalReadKey...)
 	}
-	if s.Clock.RepairSeq > best.clock.RepairSeq {
+	// Only accept RepairSeq from peers presenting a verified certificate matching
+	// best.clusterID with RepairSeq <= Newest.Sequence, so unmigrated peers holding
+	// untrusted m.kept certs (Newest==nil, old high RepairSeq) cannot poison the cluster.
+	if certs.Newest != nil && s.ClusterID == best.clusterID &&
+		s.Clock.RepairSeq <= certs.Newest.Claims.Sequence &&
+		s.Clock.RepairSeq > best.clock.RepairSeq {
 		best.clock = s.Clock
 	}
 }
@@ -467,8 +479,10 @@ func (m *Manager) adoptAhead(states []State) {
 			nextClusterID, nextCerts = s.ClusterID, certs
 			changed = true
 		}
-		if nextClusterID == s.ClusterID && s.Clock.RepairSeq > nextClock.RepairSeq {
-			merged := nextClock.MergeWithCert(s.Clock, nextCerts.Newest, now)
+		if nextClusterID == s.ClusterID && nextCerts.Newest != nil &&
+			s.Clock.RepairSeq <= nextCerts.Newest.Claims.Sequence &&
+			s.Clock.RepairSeq > nextClock.RepairSeq {
+			merged := nextClock.MergeWithCerts(s.Clock, nextCerts, now)
 			if merged != nextClock {
 				nextClock = merged
 				repaired = true
@@ -553,15 +567,16 @@ func (m *Manager) pushPending(term uint64) {
 	if m.ackedTerm != term {
 		m.acked, m.ackedTerm = map[string]uint64{}, term
 	}
-	durable := m.diskRev == m.rev
+	stateDurable := m.diskRev == m.rev && m.diskRepairSeq == m.clock.RepairSeq
+	ledgerDurable := !m.ledgerDirty && m.diskLedgerVer == m.ledgerVer
 	st, rev := m.stateLocked(), m.rev
 	var ledPtr *LedgerSnapshot
-	if m.ledgerVer.Term > 0 {
-		snap := m.snapshotLedgerLocked()
+	if stateDurable && ledgerDurable && m.ledgerVer.Term > 0 {
+		snap := LedgerSnapshot{LedgerVersion: m.ledgerVer, Entries: m.ledger.Entries()}
 		ledPtr = &snap
 	}
 	m.mu.Unlock()
-	if !durable {
+	if !stateDurable {
 		return
 	}
 	mem, err := m.raft.Membership()
@@ -615,7 +630,10 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	if in.Newest == rawOf(m.certs.Newest) && in.Prev == rawOf(m.certs.Prev) &&
 		(in.ClusterID == m.clusterID || (in.ClusterID == "" && in.Newest == "")) &&
 		(len(in.InternalReadKey) != InternalKeySize || bytes.Equal(m.key, in.InternalReadKey)) {
-		clock := m.clock.MergeWithCert(in.Clock, m.certs.Newest, now)
+		clock := m.clock
+		if m.certs.Newest == nil || in.Clock.RepairSeq <= m.certs.Newest.Claims.Sequence {
+			clock = m.clock.MergeWithCerts(in.Clock, m.certs, now)
+		}
 		if clock.RepairSeq == m.clock.RepairSeq && m.isDurableLocked() {
 			m.clock = clock
 			if from.Term > m.lastSyncTerm {
@@ -695,7 +713,14 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	if clearKept {
 		baseClock.RepairSeq = 0
 	}
-	nextClock := baseClock.MergeWithCert(in.Clock, nextCerts.Newest, now)
+	nextClock := baseClock
+	// Only merge in.Clock when neither side holds a verified cert, OR the leader
+	// presents a verified cert at or above in.Clock.RepairSeq (preventing an
+	// unmigrated empty-cert leader with old m.kept RepairSeq from poisoning a
+	// migrated follower).
+	if nextCerts.Newest == nil || (incoming.Newest != nil && in.Clock.RepairSeq <= incoming.Newest.Claims.Sequence) {
+		nextClock = baseClock.MergeWithCerts(in.Clock, nextCerts, now)
+	}
 	if clearKept && nextClock.RepairSeq == 0 && nextCerts.Newest != nil {
 		nextClock = nextClock.RepairOnImport(nextCerts.Newest, now)
 	}
@@ -720,11 +745,19 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 	}
 
 	if err := m.checkSender(from); err != nil {
+		if needWrite {
+			m.mu.Lock()
+			m.diskRev = 0
+			m.mu.Unlock()
+		}
 		return State{}, err
 	}
 	m.mu.Lock()
 	if from.Term < m.lastSyncTerm {
 		last := m.lastSyncTerm
+		if needWrite {
+			m.diskRev = 0
+		}
 		m.mu.Unlock()
 		return State{}, errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
 	}
@@ -759,6 +792,11 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 	}
 
 	m.mu.Lock()
+	if from.Term < m.lastSyncTerm {
+		last := m.lastSyncTerm
+		m.mu.Unlock()
+		return errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
+	}
 	switch {
 	case m.ledgerVer.Less(in.LedgerVersion):
 		nextLedger := NewLedger(in.Entries)
@@ -772,9 +810,21 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 			return err
 		}
 		if err := m.checkSender(from); err != nil {
+			m.mu.Lock()
+			m.diskRev = 0
+			m.mu.Unlock()
 			return err
 		}
 		m.mu.Lock()
+		if from.Term < m.lastSyncTerm {
+			last := m.lastSyncTerm
+			m.diskRev = 0
+			m.mu.Unlock()
+			return errorf(CodeNotLeader, "stale leader term %d < %d", from.Term, last)
+		}
+		if from.Term > m.lastSyncTerm {
+			m.lastSyncTerm = from.Term
+		}
 		m.ledger = nextLedger
 		m.ledgerVer = in.LedgerVersion
 		if in.LedgerVersion.Term > m.ledgerEpoch {
@@ -788,6 +838,9 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 	case m.ledgerVer == in.LedgerVersion:
 		same := m.ledger.equalsEntries(in.Entries)
 		durable := m.isDurableLocked()
+		if same && from.Term > m.lastSyncTerm {
+			m.lastSyncTerm = from.Term
+		}
 		m.mu.Unlock()
 		if !same {
 			glog.Errorf("license: ledger %d/%d from %s differs from the local copy", in.Term, in.Revision, from.Address)

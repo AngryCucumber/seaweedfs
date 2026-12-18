@@ -3,6 +3,7 @@ package weed_server
 import (
 	"context"
 	"fmt"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -16,28 +17,37 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 
 	glog.V(1).Infof("AtomicRenameEntry %v", req)
 
-	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
-	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	rawOldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
+	rawNewParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
-	if err := fs.filer.CanRename(oldParent, newParent, req.OldName); err != nil {
+	if err := fs.filer.CanRenameEntry(rawOldParent, req.OldName, rawNewParent, req.NewName); err != nil {
 		return nil, err
 	}
-	if err := fs.licenseCanRename(oldParent, req.OldName, newParent, req.NewName); err != nil {
-		return nil, err
-	}
+
+	oldFull := util.FullPath(path.Clean(string(rawOldParent.Child(req.OldName))))
+	newFull := util.FullPath(path.Clean(string(rawNewParent.Child(req.NewName))))
+	oldDir, oldName := oldFull.DirAndName()
+	newDir, newName := newFull.DirAndName()
+	oldParent := util.FullPath(oldDir)
+	newParent := util.FullPath(newDir)
 
 	ctx, err := fs.filer.BeginTransaction(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
+	oldEntry, err := fs.filer.FindEntry(ctx, oldFull)
 	if err != nil {
 		fs.filer.RollbackTransaction(ctx)
 		return nil, fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
 	}
 
-	moveErr := fs.moveEntry(ctx, nil, nil, oldParent, oldEntry, newParent, req.NewName, req.Signatures)
+	if err := fs.licenseCanRenameEntry(oldParent, oldName, oldEntry.IsDirectory(), newParent, newName); err != nil {
+		fs.filer.RollbackTransaction(ctx)
+		return nil, err
+	}
+
+	moveErr := fs.moveEntry(ctx, nil, nil, oldParent, oldEntry, newParent, newName, req.Signatures)
 	if moveErr != nil {
 		fs.filer.RollbackTransaction(ctx)
 		return nil, fmt.Errorf("%s/%s move error: %v", req.OldDirectory, req.OldName, moveErr)
@@ -55,15 +65,19 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 
 	glog.V(1).Infof("StreamRenameEntry %v", req)
 
-	oldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
-	newParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
+	rawOldParent := util.FullPath(filepath.ToSlash(req.OldDirectory))
+	rawNewParent := util.FullPath(filepath.ToSlash(req.NewDirectory))
 
-	if err := fs.filer.CanRename(oldParent, newParent, req.OldName); err != nil {
+	if err := fs.filer.CanRenameEntry(rawOldParent, req.OldName, rawNewParent, req.NewName); err != nil {
 		return err
 	}
-	if err := fs.licenseCanRename(oldParent, req.OldName, newParent, req.NewName); err != nil {
-		return err
-	}
+
+	oldFull := util.FullPath(path.Clean(string(rawOldParent.Child(req.OldName))))
+	newFull := util.FullPath(path.Clean(string(rawNewParent.Child(req.NewName))))
+	oldDir, oldName := oldFull.DirAndName()
+	newDir, newName := newFull.DirAndName()
+	oldParent := util.FullPath(oldDir)
+	newParent := util.FullPath(newDir)
 
 	ctx := context.Background()
 
@@ -72,15 +86,20 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 		return err
 	}
 
-	oldEntry, err := fs.filer.FindEntry(ctx, oldParent.Child(req.OldName))
+	oldEntry, err := fs.filer.FindEntry(ctx, oldFull)
 	if err != nil {
 		fs.filer.RollbackTransaction(ctx)
 		return fmt.Errorf("%s/%s not found: %v", req.OldDirectory, req.OldName, err)
 	}
 
+	if err := fs.licenseCanRenameEntry(oldParent, oldName, oldEntry.IsDirectory(), newParent, newName); err != nil {
+		fs.filer.RollbackTransaction(ctx)
+		return err
+	}
+
 	if oldEntry.IsDirectory() {
 		// follow https://pubs.opengroup.org/onlinepubs/000095399/functions/rename.html
-		targetDir := newParent.Child(req.NewName)
+		targetDir := newFull
 		newEntry, err := fs.filer.FindEntry(ctx, targetDir)
 		if err == nil {
 			if !newEntry.IsDirectory() {
@@ -88,13 +107,14 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 				return fmt.Errorf("%s is not directory", targetDir)
 			}
 			if entries, _, _ := fs.filer.ListDirectoryEntries(context.Background(), targetDir, "", false, 1, "", "", ""); len(entries) > 0 {
+				fs.filer.RollbackTransaction(ctx)
 				return fmt.Errorf("%s is not empty", targetDir)
 			}
 		}
 	}
 
 	contentFilter := fs.newLicenseContentFilter(stream.Context())
-	moveErr := fs.moveEntry(ctx, stream, contentFilter, oldParent, oldEntry, newParent, req.NewName, req.Signatures)
+	moveErr := fs.moveEntry(ctx, stream, contentFilter, oldParent, oldEntry, newParent, newName, req.Signatures)
 	if moveErr != nil {
 		fs.filer.RollbackTransaction(ctx)
 		return fmt.Errorf("%s/%s move error: %v", req.OldDirectory, req.OldName, moveErr)
@@ -159,7 +179,9 @@ func (fs *FilerServer) moveFolderSubEntries(ctx context.Context, stream filer_pb
 
 func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.SeaweedFiler_StreamRenameEntryServer, contentFilter *licenseContentFilter, oldParent util.FullPath, entry *filer.Entry, newParent util.FullPath, newName string, moveFolderSubEntries func() error, signatures []int32) error {
 
-	oldPath, newPath := oldParent.Child(entry.Name()), newParent.Child(newName)
+	oldPath := util.FullPath(path.Clean(string(oldParent.Child(entry.Name()))))
+	newPath := util.FullPath(path.Clean(string(newParent.Child(newName))))
+	cleanNewDir, _ := newPath.DirAndName()
 
 	glog.V(1).Infof("moving entry %s => %s", oldPath, newPath)
 
@@ -185,7 +207,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 	}
 	if stream != nil {
 		pbEntry := newEntry.ToProtoEntry()
-		contentFilter.apply(string(newParent), pbEntry)
+		contentFilter.apply(cleanNewDir, pbEntry)
 		if err := stream.Send(&filer_pb.StreamRenameEntryResponse{
 			Directory: string(oldParent),
 			EventNotification: &filer_pb.EventNotification{
@@ -194,7 +216,7 @@ func (fs *FilerServer) moveSelfEntry(ctx context.Context, stream filer_pb.Seawee
 				},
 				NewEntry:           pbEntry,
 				DeleteChunks:       false,
-				NewParentPath:      string(newParent),
+				NewParentPath:      cleanNewDir,
 				IsFromOtherCluster: false,
 				Signatures:         nil,
 			},

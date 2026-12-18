@@ -296,6 +296,9 @@ func (c *ChunkStreamReader) Read(p []byte) (n int, err error) {
 }
 
 func (c *ChunkStreamReader) doRead(p []byte) (n int, err error) {
+	if c.initErr != nil {
+		return 0, c.initErr
+	}
 	// fmt.Printf("do read [%d,%d) at %s[%d,%d)\n", c.logicOffset, c.logicOffset+int64(len(p)), c.chunk, c.bufferOffset, c.bufferOffset+int64(len(c.buffer)))
 	for n < len(p) {
 		// println("read", c.logicOffset)
@@ -347,27 +350,49 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 		return c.initErr
 	}
 	// stay in the same chunk
-	if c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
+	if len(c.buffer) > 0 && c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
 		return nil
 	}
 	// glog.V(2).Infof("c.chunkView: %v buffer:[%d,%d) offset:%d totalSize:%d", c.chunkView, c.bufferOffset, c.bufferOffset+int64(len(c.buffer)), offset, c.totalSize)
 
-	// find a possible chunk view
+	// Walk strictly backward or forward from c.chunkView based on the node's
+	// own ViewOffset (not stale c.bufferOffset), and only advance c.chunkView
+	// after fetchChunkToBuffer succeeds so a failed fetch (e.g. ErrLicenseDenied)
+	// never strands subsequent ReadAt calls on the wrong side of the list.
 	p := c.chunkView
+	if p == nil {
+		return io.EOF
+	}
+	if offset < p.Value.ViewOffset {
+		for p != nil {
+			chunk := p.Value
+			if insideChunk(offset, chunk) {
+				if err = c.fetchChunkToBuffer(chunk); err != nil {
+					return err
+				}
+				c.chunkView = p
+				return nil
+			}
+			if offset >= chunk.ViewOffset+int64(chunk.ViewSize) {
+				return io.EOF
+			}
+			p = p.Prev
+		}
+		return io.EOF
+	}
 	for p != nil {
 		chunk := p.Value
-		// glog.V(2).Infof("prepareBufferFor check chunk:[%d,%d)", chunk.ViewOffset, chunk.ViewOffset+int64(chunk.ViewSize))
 		if insideChunk(offset, chunk) {
-			if c.isBufferEmpty() || c.bufferOffset != chunk.ViewOffset {
-				c.chunkView = p
-				return c.fetchChunkToBuffer(chunk)
+			if err = c.fetchChunkToBuffer(chunk); err != nil {
+				return err
 			}
+			c.chunkView = p
+			return nil
 		}
-		if offset < c.bufferOffset {
-			p = p.Prev
-		} else {
-			p = p.Next
+		if offset < chunk.ViewOffset {
+			return io.EOF
 		}
+		p = p.Next
 	}
 
 	return io.EOF
@@ -383,8 +408,10 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	var shouldRetry bool
 	for _, urlString := range urlStrings {
 		// Used by chunk merge and metadata log replay inside the filer,
-		// so it carries the internal read token (plan 1.4).
-		shouldRetry, err = util_http.ReadUrlAsStreamWithHeader(urlString+"?readDeleted=true", "", internalReadHeader(), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
+		// so it carries the internal read token (plan 1.4). Because the whole
+		// chunk is buffered and reset on retry, a mid-stream gzip error on one
+		// replica can safely fail over to another replica.
+		shouldRetry, err = util_http.ReadUrlAsStreamBufferedWithHeader(urlString+"?readDeleted=true", "", internalReadHeader(), chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
 			buffer.Write(data)
 		})
 		if !shouldRetry {

@@ -99,6 +99,9 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 	// send the data to the OS
 	glog.V(4).Infof("doFlush %s fh %d", fileFullPath, fh.fh)
 
+	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.ExclusiveLock)
+	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+
 	if !wfs.IsOverQuota {
 		if err := fh.dirtyPages.FlushData(); err != nil {
 			glog.Errorf("%v doFlush: %v", fileFullPath, err)
@@ -109,9 +112,6 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 	if wfs.IsOverQuota {
 		return fuse.Status(syscall.ENOSPC)
 	}
-
-	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("doFlush", fh.fh, util.ExclusiveLock)
-	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 
 	fh.entryLock.RLock()
 	dirty := fh.dirtyMetadata
@@ -148,6 +148,10 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 			entry.Attributes.Mtime = time.Now().Unix()
 		}
 		origChunks := append([]*filer_pb.FileChunk(nil), entry.GetChunks()...)
+		origSet := make(map[*filer_pb.FileChunk]struct{}, len(origChunks))
+		for _, c := range origChunks {
+			origSet[c] = struct{}{}
+		}
 		fh.entryLock.Unlock()
 
 		glog.V(4).Infof("%s set chunks: %v", fileFullPath, len(origChunks))
@@ -164,7 +168,16 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 
 		fh.entryLock.Lock()
 		entry = fh.GetEntry()
-		entry.Chunks = mergedChunks
+		// Preserve any chunks appended by concurrent addUploadedChunk calls
+		// while entryLock was released during compaction/manifestization.
+		for _, cur := range entry.GetChunks() {
+			if _, seen := origSet[cur]; !seen {
+				mergedChunks = append(mergedChunks, cur)
+			}
+		}
+		entry.UpdateEntry(func(e *filer_pb.Entry) {
+			e.Chunks = mergedChunks
+		})
 		// Clone before mapping UID/GID so concurrent Lookup/GetAttr readers
 		// never race with or observe filer-side IDs on the live handle entry.
 		reqEntry := proto.Clone(entry.GetEntry()).(*filer_pb.Entry)
@@ -178,16 +191,14 @@ func (wfs *WFS) doFlush(fh *FileHandle, uid, gid uint32) fuse.Status {
 		}
 
 		wfs.mapPbIdFromLocalToFiler(request.Entry)
-		defer wfs.mapPbIdFromFilerToLocal(request.Entry)
 
 		if err := filer_pb.CreateEntry(client, request); err != nil {
 			glog.Errorf("fh flush create %s: %v", fileFullPath, err)
 			return fmt.Errorf("fh flush create %s: %v", fileFullPath, err)
 		}
 
-		metaEntry := proto.Clone(request.Entry).(*filer_pb.Entry)
-		wfs.mapPbIdFromFilerToLocal(metaEntry)
-		wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry(request.Directory, metaEntry))
+		// metaCache stores filer-side UID/GID and translates FilerToLocal on read.
+		wfs.metaCache.InsertEntry(context.Background(), filer.FromPbEntry(request.Directory, request.Entry))
 
 		return nil
 	})

@@ -22,15 +22,33 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	}
 
 	inode := input.NodeId
-	_, _, entry, status := wfs.maybeReadEntry(inode)
+	_, fh, entry, status := wfs.maybeReadEntry(inode)
 	if status == fuse.OK {
 		out.AttrValid = 1
-		wfs.setAttrByPbEntry(&out.Attr, inode, entry, true)
+		if fh != nil {
+			fh.entryLock.RLock()
+			le := fh.GetEntry()
+			le.RLock()
+			if le.Entry != nil {
+				wfs.setAttrByPbEntry(&out.Attr, inode, le.Entry, true)
+			}
+			le.RUnlock()
+			fh.entryLock.RUnlock()
+		} else {
+			wfs.setAttrByPbEntry(&out.Attr, inode, entry, true)
+		}
 		return status
 	} else {
 		if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 			out.AttrValid = 1
-			wfs.setAttrByPbEntry(&out.Attr, inode, fh.entry.GetEntry(), true)
+			fh.entryLock.RLock()
+			le := fh.GetEntry()
+			le.RLock()
+			if le.Entry != nil {
+				wfs.setAttrByPbEntry(&out.Attr, inode, le.Entry, true)
+			}
+			le.RUnlock()
+			fh.entryLock.RUnlock()
 			out.Nlink = 0
 			return fuse.OK
 		}
@@ -134,9 +152,13 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				trimmed := make([]byte, size)
 				copy(trimmed, entry.Content[:size])
 				entry.Content = trimmed
-				sum := md5.Sum(entry.Content)
-				entry.Attributes.Md5 = sum[:]
-			} else if size > uint64(len(entry.Content)) && size <= maxInlineExtendBytes {
+				if len(entry.Chunks) == 0 {
+					sum := md5.Sum(entry.Content)
+					entry.Attributes.Md5 = sum[:]
+				} else {
+					entry.Attributes.Md5 = nil
+				}
+			} else if len(entry.Chunks) == 0 && size > uint64(len(entry.Content)) && size <= maxInlineExtendBytes {
 				padded := make([]byte, size)
 				copy(padded, entry.Content)
 				entry.Content = padded

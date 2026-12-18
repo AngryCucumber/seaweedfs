@@ -86,6 +86,7 @@ func runFilerCat(cmd *Command, args []string) bool {
 
 	var outFile *os.File
 	var tmpPath string
+	var targetPath string
 	openWriter := func() (io.Writer, error) {
 		if *filerCat.output == "" {
 			return os.Stdout, nil
@@ -94,19 +95,21 @@ func runFilerCat(cmd *Command, args []string) bool {
 			return outFile, nil
 		}
 		fmt.Printf("saving %s to %s\n", filerSource, *filerCat.output)
-		if fi, statErr := os.Stat(*filerCat.output); statErr == nil && !fi.Mode().IsRegular() {
+		var useTemp bool
+		targetPath, useTemp = resolveFilerCatTarget(*filerCat.output)
+		if !useTemp {
 			// Non-regular targets (e.g. /dev/null or FIFOs) are opened directly
 			// without sibling temp files or os.Rename.
-			f, err := os.OpenFile(*filerCat.output, os.O_WRONLY, 0)
+			f, err := os.OpenFile(targetPath, os.O_WRONLY, 0)
 			if err != nil {
-				return nil, fmt.Errorf("open output %s: %w", *filerCat.output, err)
+				return nil, fmt.Errorf("open output %s: %w", targetPath, err)
 			}
 			outFile = f
 			return f, nil
 		}
-		f, err := os.CreateTemp(filepath.Dir(*filerCat.output), ".filer-cat-*.tmp")
+		f, err := os.CreateTemp(filepath.Dir(targetPath), ".filer-cat-*.tmp")
 		if err != nil {
-			return nil, fmt.Errorf("open temp file for %s: %w", *filerCat.output, err)
+			return nil, fmt.Errorf("open temp file for %s: %w", targetPath, err)
 		}
 		outFile = f
 		tmpPath = f.Name()
@@ -149,7 +152,7 @@ func runFilerCat(cmd *Command, args []string) bool {
 		if tmpPath != "" {
 			if err == nil {
 				if chmodErr := os.Chmod(tmpPath, 0644); chmodErr == nil {
-					err = os.Rename(tmpPath, *filerCat.output)
+					err = os.Rename(tmpPath, targetPath)
 				} else {
 					err = chmodErr
 				}
@@ -167,4 +170,26 @@ func runFilerCat(cmd *Command, args []string) bool {
 	}
 
 	return true
+}
+
+func resolveFilerCatTarget(fileName string) (targetPath string, useTemp bool) {
+	if lfi, lerr := os.Lstat(fileName); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		if realPath, evalErr := filepath.EvalSymlinks(fileName); evalErr == nil {
+			if fi, statErr := os.Stat(realPath); statErr == nil && !fi.Mode().IsRegular() {
+				return realPath, false
+			}
+			return realPath, true
+		}
+		if linkDst, rerr := os.Readlink(fileName); rerr == nil {
+			if !filepath.IsAbs(linkDst) {
+				linkDst = filepath.Join(filepath.Dir(fileName), linkDst)
+			}
+			return filepath.Clean(linkDst), true
+		}
+		return fileName, false
+	}
+	if fi, statErr := os.Stat(fileName); statErr == nil && !fi.Mode().IsRegular() {
+		return fileName, false
+	}
+	return fileName, true
 }

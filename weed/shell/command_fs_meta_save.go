@@ -73,25 +73,23 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	// For regular files (or paths not yet created), write to a sibling temp
 	// file and atomically rename on success so a failed/hidden dump never
-	// clobbers an existing -o backup. Non-regular targets (e.g. /dev/null or
+	// clobbers an existing -o backup. Symlinks are resolved to their target so
+	// the symlink itself is preserved; non-regular targets (e.g. /dev/null or
 	// FIFOs) are opened directly without temp files or rename.
-	useTemp := true
-	if fi, statErr := os.Stat(fileName); statErr == nil && !fi.Mode().IsRegular() {
-		useTemp = false
-	}
+	targetPath, useTemp := resolveMetaSaveTarget(fileName)
 	var dst *os.File
 	var tmpFileName string
 	var openErr error
 	if useTemp {
-		dst, openErr = os.CreateTemp(filepath.Dir(fileName), ".fs-meta-save-*.tmp")
+		dst, openErr = os.CreateTemp(filepath.Dir(targetPath), ".fs-meta-save-*.tmp")
 		if openErr != nil {
-			return fmt.Errorf("failed to create temp file for %s: %v", fileName, openErr)
+			return fmt.Errorf("failed to create temp file for %s: %v", targetPath, openErr)
 		}
 		tmpFileName = dst.Name()
 	} else {
-		dst, openErr = os.OpenFile(fileName, os.O_WRONLY, 0)
+		dst, openErr = os.OpenFile(targetPath, os.O_WRONLY, 0)
 		if openErr != nil {
-			return fmt.Errorf("failed to open output %s: %v", fileName, openErr)
+			return fmt.Errorf("failed to open output %s: %v", targetPath, openErr)
 		}
 	}
 	keepTmp := !useTemp
@@ -159,7 +157,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 			if chmodErr := os.Chmod(tmpFileName, 0644); chmodErr != nil {
 				return chmodErr
 			}
-			if renameErr := os.Rename(tmpFileName, fileName); renameErr != nil {
+			if renameErr := os.Rename(tmpFileName, targetPath); renameErr != nil {
 				return renameErr
 			}
 			keepTmp = true
@@ -169,6 +167,30 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 
 	return err
 
+}
+
+func resolveMetaSaveTarget(fileName string) (targetPath string, useTemp bool) {
+	if lfi, lerr := os.Lstat(fileName); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
+		if realPath, evalErr := filepath.EvalSymlinks(fileName); evalErr == nil {
+			if fi, statErr := os.Stat(realPath); statErr == nil && !fi.Mode().IsRegular() {
+				return realPath, false
+			}
+			return realPath, true
+		}
+		// Dangling symlink: resolve its link target so atomic rename creates the
+		// target file while preserving the symlink itself.
+		if linkDst, rerr := os.Readlink(fileName); rerr == nil {
+			if !filepath.IsAbs(linkDst) {
+				linkDst = filepath.Join(filepath.Dir(fileName), linkDst)
+			}
+			return filepath.Clean(linkDst), true
+		}
+		return fileName, false
+	}
+	if fi, statErr := os.Stat(fileName); statErr == nil && !fi.Mode().IsRegular() {
+		return fileName, false
+	}
+	return fileName, true
 }
 
 func doTraverseBfsAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, genFn func(entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{})) error {

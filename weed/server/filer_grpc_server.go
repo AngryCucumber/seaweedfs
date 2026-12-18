@@ -160,17 +160,21 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 		// UpdateEntry without resurrecting valid-license sparse overwrites (plan 8.24 N4).
 		allowRead := fs.licenseAllowRead()
 		var existing *filer.Entry
+		var fromHardLink bool
 		if !req.OExcl {
 			if found, findErr := fs.filer.FindEntry(ctx, util.NewFullPath(req.Directory, req.Entry.Name)); findErr == nil {
 				existing = found
 			}
 		}
 		if existing == nil && len(req.Entry.HardLinkId) > 0 {
-			if found, hlErr := fs.hardLinkEntry(ctx, req.Entry.HardLinkId); hlErr == nil {
+			if found, hlErr := fs.hardLinkEntry(ctx, req.Entry.HardLinkId); hlErr == nil && found != nil {
 				existing = found
+				fromHardLink = true
 			}
 		}
-		if existing != nil && licenseKeepsStoredContentWithMode(existing, req.Entry, allowRead) {
+		// Creating a new hard link referencing an existing shared hard-link
+		// blob is never a sparse zero overwrite of the file's bytes.
+		if existing != nil && licenseKeepsStoredContentWithMode(existing, req.Entry, allowRead && !fromHardLink) {
 			req.Entry.Content = existing.Content
 		}
 	}

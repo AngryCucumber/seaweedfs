@@ -408,6 +408,101 @@ out1=$(ARCH="   " bash "$ROOT/package/build/massdb-package.sh" 2>&1); r1=$?
 out2=$(ARCH="*" bash "$ROOT/package/build/massdb-package.sh" 2>&1); r2=$?
 expect "P3-3: massdb-package.sh 拒绝空白 ARCH 与通配符 ARCH=*" '[ "$r1" = 1 ] && [ "$r2" = 1 ] && grep -q "不支持的 ARCH: \*" <<<"$out2"'
 
+# ---- 10c. 组合缺陷回归：.reclaim 死锁自愈、锁 TOCTOU、无 /proc argv 解析、多行 ARCH ----
+# 1. P1 #1: SIGKILL 残留 .reclaim 目录（空目录 / 死 PID）不再导致永久死锁（OSS 与 Cassandra 均自愈）
+rm -rf "$PKG/master/bin/.master.lock" "$PKG/master/bin/.master.lock.reclaim" "$PKG/master/bin/.master.lock.reclaim.sweep" "$PKG/master/bin/master.pid"
+mkdir -p "$PKG/master/bin/.master.lock" "$PKG/master/bin/.master.lock.reclaim"
+echo "999999" >"$PKG/master/bin/.master.lock/pid"
+echo "888888" >"$PKG/master/bin/.master.lock.reclaim/pid"
+LOCK_EMPTY_GRACE_SECONDS=1 START_CHECK_SECONDS=1 "$PKG/master/bin/start_master.sh" --daemon >/dev/null 2>&1
+st_reclaim_oss=$?
+pid=$(cat "$PKG/master/bin/master.pid" 2>/dev/null)
+LEFTOVER+=("${pid:-}")
+expect "Combo P1 #1a: OSS 残留 .reclaim 目录（死 PID）自动恢复不死锁" '[ "$st_reclaim_oss" = 0 ] && [ -n "$pid" ] && alive "$pid"'
+"$PKG/master/bin/stop_master.sh" >/dev/null 2>&1
+
+cass_reclaim_ok=0
+(
+	CASSANDRA_HOME=$T/cass-reclaim
+	mkdir -p "$CASSANDRA_HOME/bin/.cassandra.lock" "$CASSANDRA_HOME/bin/.cassandra.lock.reclaim"
+	echo "999999" >"$CASSANDRA_HOME/bin/.cassandra.lock/pid"
+	# shellcheck source=../meta/cassandra/bin/massdb-cassandra-common.sh
+	source "$ROOT/package/meta/cassandra/bin/massdb-cassandra-common.sh"
+	LOCK_EMPTY_GRACE_SECONDS=1 cass_lock >/dev/null 2>&1 || exit 1
+	cass_unlock
+) && cass_reclaim_ok=1
+expect "Combo P1 #1b: Cassandra 残留空 .reclaim 目录自动恢复不死锁" '[ "$cass_reclaim_ok" = 1 ]'
+
+# 2. P1 #2: 快路径 mkdir 与并发 reclaim 间无 TOCTOU 双持锁
+toctou_ok=0
+(
+	ROLE=master
+	REQUIRED_DIRS="mdir"
+	# shellcheck source=../bin/massdb-oss-role.sh
+	source "$ROOT/package/bin/massdb-oss-role.sh"
+	LOCK_DIR=$T/toctou-lock/.master.lock
+	mkdir -p "$T/toctou-lock"
+	rm -rf "$LOCK_DIR" "$LOCK_DIR.reclaim" "$LOCK_DIR.reclaim.sweep"
+	# 进程 A 模拟快路径 mkdir 后停顿 0.25s 再写 pid，进程 B 同时尝试持锁（应等满宽限期并发现 A 存活而退出）
+	(
+		massdb_oss_write_dir_pid() {
+			sleep 0.25
+			local dir=$1 tmp="$1/.pid.$$"
+			echo "$$" >"$tmp" 2>/dev/null && mv -f "$tmp" "$dir/pid" 2>/dev/null
+		}
+		LOCK_EMPTY_GRACE_SECONDS=1 massdb_oss_lock >/dev/null 2>&1 || exit 1
+		sleep 0.6
+		massdb_oss_unlock
+		exit 0
+	) &
+	pa=$!
+	sleep 0.05
+	(
+		LOCK_EMPTY_GRACE_SECONDS=1 massdb_oss_lock >/dev/null 2>&1 || exit 1
+		massdb_oss_unlock
+		exit 0
+	) &
+	pb=$!
+	wait "$pa"; ra=$?
+	wait "$pb"; rb=$?
+	[ $(( (ra == 0) + (rb == 0) )) -eq 1 ]
+) && toctou_ok=1
+expect "Combo P1 #2: 快路径 mkdir 与并发 reclaim 之间严格互斥（无双持锁 TOCTOU）" '[ "$toctou_ok" = 1 ]'
+
+# 3. P2 #9: 无 /proc 下 massdb_oss_is_ours 覆盖全部 5 类命令行边界
+argv_combo_ok=0
+(
+	ROLE=master
+	REQUIRED_DIRS="mdir"
+	# shellcheck source=../bin/massdb-oss-role.sh
+	source "$ROOT/package/bin/massdb-oss-role.sh"
+	check_ps_case() {
+		local fake_comm=$1 fake_args=$2 want=$3
+		ps() {
+			case "$*" in
+			*"-o comm="*) printf '%s\n' "$fake_comm" ;;
+			*"-o args="*) printf '%s\n' "$fake_args" ;;
+			*) command ps "$@" ;;
+			esac
+		}
+		if massdb_oss_is_ours 9999999; then
+			[ "$want" = 0 ] || return 1
+		else
+			[ "$want" = 1 ] || return 1
+		fi
+	}
+	check_ps_case "/usr/local/bin/oss" "/usr/local/bin/oss -logdir=/tmp/nonexistent-combo-dir master" 1 || exit 1
+	check_ps_case "/usr/local/bin/oss" "/usr/local/bin/oss -logdir master -port=9333" 1 || exit 1
+	check_ps_case "/usr/local/bin/oss" "/usr/local/bin/oss master -v=1" 0 || exit 1
+	check_ps_case "/usr/local/bin/oss" "/usr/local/bin/oss master extra_arg" 0 || exit 1
+	check_ps_case "oss" "/tmp/oss dir/bin/oss master -mdir=/tmp/a" 0 || exit 1
+) && argv_combo_ok=1
+expect "Combo P2 #9: 无 /proc 的 massdb_oss_is_ours 正确处理 5 类参数与空格路径边界" '[ "$argv_combo_ok" = 1 ]'
+
+# 4. P3 #10: massdb-package.sh 拒绝含换行非法 ARCH
+out_nl=$(ARCH=$'arm64\nbogus' bash "$ROOT/package/build/massdb-package.sh" 2>&1); r_nl=$?
+expect "Combo P3 #10: massdb-package.sh 校验全部换行 ARCH 并拒绝 bogus" '[ "$r_nl" = 1 ] && grep -q "不支持的 ARCH: bogus" <<<"$out_nl"'
+
 # ---- 11. 真实 weed：toml 从角色 conf 目录读取，SIGTERM 停止 ----
 # weed 读到语法错误的 toml 会 Fatal 退出并报出文件路径，以此确认读的是哪个目录。
 if [ -n "${REAL_WEED:-}" ]; then

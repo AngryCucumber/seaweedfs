@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -44,5 +45,40 @@ func TestRegression_P2_FsMetaSaveToDevNullSucceeds(t *testing.T) {
 	cmd := &commandFsMetaSave{}
 	if err := cmd.Do([]string{"-o", os.DevNull, "/"}, env, &out); err != nil {
 		t.Fatalf("P2 regression: fs.meta.save -o %s failed: %v", os.DevNull, err)
+	}
+
+	// P2 #7: fs.meta.save -o <symlink-to-regular-file> must preserve the symlink
+	// and atomically update the target file.
+	dir := t.TempDir()
+	realFile := filepath.Join(dir, "backup.meta")
+	if err := os.WriteFile(realFile, []byte("old-meta"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	symLink := filepath.Join(dir, "latest.meta")
+	if err := os.Symlink(realFile, symLink); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmd.Do([]string{"-o", symLink, "/"}, env, &out); err != nil {
+		t.Fatalf("P2 #7 regression: fs.meta.save -o symlink failed: %v", err)
+	}
+	fi, err := os.Lstat(symLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("P2 #7 regression: fs.meta.save replaced symlink %s with a regular file!", symLink)
+	}
+	// Also symlink pointing to /dev/null must succeed without replacing symlink!
+	symNull := filepath.Join(dir, "null-link")
+	if err := os.Symlink(os.DevNull, symNull); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmd.Do([]string{"-o", symNull, "/"}, env, &out); err != nil {
+		t.Fatalf("P2 #7 regression: fs.meta.save -o symlink->/dev/null failed: %v", err)
+	}
+	if fiNull, err := os.Lstat(symNull); err != nil || fiNull.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("P2 #7 regression: fs.meta.save broke symlink->/dev/null: err=%v mode=%v", err, fiNull)
 	}
 }

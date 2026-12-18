@@ -118,6 +118,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	var maybeReplicateMetadataChange func(*filer_pb.SubscribeMetadataResponse)
 	lastPersistTime := time.Now()
 	lastTsNs := startFrom
+	persistedTsNs := startFrom
+	hasPersisted := false
 
 	peerSignature, err := ma.readFilerStoreSignature(peer)
 	if err != nil {
@@ -128,16 +130,20 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 	if peerSignature != f.Signature {
 		if prevTsNs, err := ma.readOffset(f, peer, peerSignature); err == nil {
 			lastTsNs = prevTsNs
-			defer func(prevTsNs int64) {
-				if lastTsNs != prevTsNs && lastTsNs != lastPersistTime.UnixNano() {
-					if err := ma.updateOffset(f, peer, peerSignature, lastTsNs); err == nil {
-						glog.V(0).Infof("last sync time with %s at %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
-					} else {
-						glog.Errorf("failed to save last sync time with %s at %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
-					}
-				}
-			}(prevTsNs)
+			persistedTsNs = prevTsNs
+			hasPersisted = true
 		}
+		defer func() {
+			if (!hasPersisted && lastTsNs != startFrom) || (hasPersisted && lastTsNs != persistedTsNs) {
+				if err := ma.updateOffset(f, peer, peerSignature, lastTsNs); err == nil {
+					persistedTsNs = lastTsNs
+					hasPersisted = true
+					glog.V(0).Infof("last sync time with %s at %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
+				} else {
+					glog.Errorf("failed to save last sync time with %s at %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
+				}
+			}
+		}()
 
 		glog.V(0).Infof("follow peer: %v, last %v (%d)", peer, time.Unix(0, lastTsNs), lastTsNs)
 		var counter int64
@@ -150,6 +156,8 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 			counter++
 			if lastPersistTime.Add(time.Minute).Before(time.Now()) {
 				if err := ma.updateOffset(f, peer, peerSignature, event.TsNs); err == nil {
+					persistedTsNs = event.TsNs
+					hasPersisted = true
 					if event.TsNs < time.Now().Add(-2*time.Minute).UnixNano() {
 						glog.V(0).Infof("sync with %s progressed to: %v %0.2f/sec", peer, time.Unix(0, event.TsNs), float64(counter)/60.0)
 					} else if !synced {
@@ -223,6 +231,12 @@ func (ma *MetaAggregator) doSubscribeToOneFiler(f *Filer, self pb.ServerAddress,
 						lastTsNs = resp.TsNs - 1
 					} else {
 						lastTsNs = 0
+					}
+					if peerSignature != f.Signature {
+						if updErr := ma.updateOffset(f, peer, peerSignature, lastTsNs); updErr == nil {
+							persistedTsNs = lastTsNs
+							hasPersisted = true
+						}
 					}
 				}
 				return fmt.Errorf("process %v: %w", resp, err)

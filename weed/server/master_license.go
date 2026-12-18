@@ -211,7 +211,7 @@ type masterPeers struct {
 
 func (p masterPeers) call(peer string, fn func(client master_pb.SeaweedClient) error) error {
 	grpcAddr := peer
-	if _, portStr, err := net.SplitHostPort(grpcAddr); err != nil || func() bool { _, pErr := parseValidPort(portStr); return pErr != nil }() {
+	if host, portStr, err := net.SplitHostPort(grpcAddr); err != nil || host == "" || func() bool { _, pErr := parseValidPort(portStr); return pErr != nil }() {
 		// Fallback for callers passing a SeaweedFS ServerAddress ("host:http.grpc")
 		// without terminating the process via pb.ServerToGrpcAddress's glog.Fatalf.
 		var convErr error

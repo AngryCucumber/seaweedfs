@@ -334,6 +334,17 @@ func ReadUrlAsStreamAuthenticated(fileUrl, jwt string, cipherKey []byte, isConte
 // ReadUrlAsStreamWithHeader is ReadUrlAsStreamAuthenticated with extra
 // request headers, sent on both the plain and the encrypted read.
 func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKey []byte, isContentGzipped bool, isFullChunk bool, offset int64, size int, fn func(data []byte)) (retryable bool, err error) {
+	return readUrlAsStreamWithHeader(fileUrl, jwt, header, cipherKey, isContentGzipped, isFullChunk, offset, size, false, fn)
+}
+
+// ReadUrlAsStreamBufferedWithHeader is ReadUrlAsStreamWithHeader for callers
+// that buffer the full response and discard/reset their buffer on error, so a
+// mid-stream gzip error on one replica can safely fail over to another replica.
+func ReadUrlAsStreamBufferedWithHeader(fileUrl, jwt string, header http.Header, cipherKey []byte, isContentGzipped bool, isFullChunk bool, offset int64, size int, fn func(data []byte)) (retryable bool, err error) {
+	return readUrlAsStreamWithHeader(fileUrl, jwt, header, cipherKey, isContentGzipped, isFullChunk, offset, size, true, fn)
+}
+
+func readUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKey []byte, isContentGzipped bool, isFullChunk bool, offset int64, size int, allowRetryAfterEmit bool, fn func(data []byte)) (retryable bool, err error) {
 	if cipherKey != nil {
 		return readEncryptedUrl(fileUrl, jwt, header, cipherKey, isContentGzipped, isFullChunk, offset, size, fn)
 	}
@@ -411,7 +422,7 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 				// already emitted to fn, mark non-retryable so a stream-resume
 				// caller never skips past them on a second replica.
 				if _, err = io.Copy(io.Discard, reader); err != nil {
-					return !emitted, err
+					return allowRetryAfterEmit || !emitted, err
 				}
 			}
 			return false, nil
@@ -419,9 +430,9 @@ func ReadUrlAsStreamWithHeader(fileUrl, jwt string, header http.Header, cipherKe
 		if err != nil {
 			// On a gzip stream, bytes already emitted to fn have not passed
 			// trailer verification (or failed checksum verification), so mark
-			// non-retryable so a stream-resume caller never skips past corrupt
-			// bytes on another replica.
-			if contentEncoding == "gzip" && emitted {
+			// non-retryable for streaming callers that cannot rewind, while
+			// buffered callers that reset their buffer can fail over cleanly.
+			if contentEncoding == "gzip" && emitted && !allowRetryAfterEmit {
 				return false, err
 			}
 			return true, err
@@ -437,16 +448,16 @@ func readEncryptedUrl(fileUrl, jwt string, header http.Header, cipherKey []byte,
 	}
 	decryptedData, err := util.Decrypt(encryptedData, util.CipherKey(cipherKey))
 	if err != nil {
-		return false, fmt.Errorf("decrypt %s: %v", fileUrl, err)
+		return true, fmt.Errorf("decrypt %s: %w", fileUrl, err)
 	}
 	if isContentCompressed {
 		decryptedData, err = util.DecompressData(decryptedData)
 		if err != nil {
-			glog.V(0).Infof("unzip decrypt %s: %v", fileUrl, err)
+			return true, fmt.Errorf("unzip decrypt %s: %w", fileUrl, err)
 		}
 	}
 	if len(decryptedData) < int(offset)+size {
-		return false, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, int(offset)+size)
+		return true, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, int(offset)+size)
 	}
 	if isFullChunk {
 		// Only the first size bytes of a chunk truncated in place, as in
@@ -541,7 +552,7 @@ func RetriedFetchChunkData(buffer []byte, urlStrings []string, cipherKey []byte,
 			if strings.Contains(urlString, "%") {
 				urlString = url.PathEscape(urlString)
 			}
-			shouldRetry, err = ReadUrlAsStream(urlString+"?readDeleted=true", cipherKey, isGzipped, isFullChunk, offset, len(buffer), func(data []byte) {
+			shouldRetry, err = ReadUrlAsStreamBufferedWithHeader(urlString+"?readDeleted=true", "", nil, cipherKey, isGzipped, isFullChunk, offset, len(buffer), func(data []byte) {
 				if n < len(buffer) {
 					x := copy(buffer[n:], data)
 					n += x
