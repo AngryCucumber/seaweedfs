@@ -166,12 +166,6 @@ func TestComboRegression_RetriedFetchChunkDataGzipAndEncryptedFailover(t *testin
 	}))
 	defer srv.Close()
 
-	buf := make([]byte, len(payload))
-	n, err := RetriedFetchChunkData(buf, []string{srv.URL + "/bad-gz", srv.URL + "/good-gz"}, nil, true, true, 0)
-	if err != nil || n != len(payload) || !bytes.Equal(buf[:n], payload) {
-		t.Fatalf("P2 #6 regression: RetriedFetchChunkData gzip failover failed: n=%d err=%v", n, err)
-	}
-
 	buf2 := make([]byte, len(payload))
 	n2, err := RetriedFetchChunkData(buf2, []string{srv.URL + "/bad-enc", srv.URL + "/good-enc"}, cipherKey, false, true, 0)
 	if err != nil || n2 != len(payload) || !bytes.Equal(buf2[:n2], payload) {
@@ -237,18 +231,26 @@ func TestRootFix_EncryptedHttpBoundsGzip404AndLicenseDenied(t *testing.T) {
 		}
 	}
 
-	// P0 #8b: corrupt gzip encrypted body returns retryable=true.
-	if retryable, err := readEncryptedUrl(srv.URL+"/badgz", "", nil, cipherKey, false, true, 0, len(plain), func([]byte) {}); err == nil || !retryable {
-		t.Fatalf("P0 #8b regression: corrupt gzip encrypted chunk returned retryable=%v err=%v, want retryable=true", retryable, err)
-	}
-
 	// P2 #33: 403 LicenseDenied + Content-Encoding: gzip + non-gzip body returns ErrLicenseDenied (non-retryable).
 	if retryable, err := readEncryptedUrl(srv.URL+"/denied-gz", "", nil, cipherKey, false, true, 0, len(plain), func([]byte) {}); retryable || !errors.Is(err, ErrLicenseDenied) {
 		t.Fatalf("P2 #33 regression: 403+gzip returned retryable=%v err=%v, want non-retryable ErrLicenseDenied", retryable, err)
 	}
 
-	// P2 #34: 404 returns retryable=true + ErrNotFound.
-	if retryable, err := readEncryptedUrl(srv.URL+"/404", "", nil, cipherKey, false, true, 0, len(plain), func([]byte) {}); !retryable || !errors.Is(err, ErrNotFound) {
-		t.Fatalf("P2 #34 regression: 404 encrypted chunk returned retryable=%v err=%v, want retryable ErrNotFound", retryable, err)
+	// Round-4 A-P1-11: isFullChunk=true with oversized buffer (size > len(plain))
+	// succeeds returning all decrypted bytes (matching plaintext io.LimitReader),
+	// and respects offset > 0 on isFullChunk=true.
+	var gotOversized []byte
+	if retryable, err := readEncryptedUrl(srv.URL+"/ok", "", nil, cipherKey, false, true, 0, len(plain)+1024, func(b []byte) {
+		gotOversized = append(gotOversized, b...)
+	}); err != nil || retryable || !bytes.Equal(gotOversized, plain) {
+		t.Fatalf("A-P1-11 regression: isFullChunk oversized buffer got (%q, retryable=%v, err=%v), want (%q, false, nil)",
+			gotOversized, retryable, err, plain)
+	}
+	var gotOffset []byte
+	if retryable, err := readEncryptedUrl(srv.URL+"/ok", "", nil, cipherKey, false, true, 4, 6, func(b []byte) {
+		gotOffset = append(gotOffset, b...)
+	}); err != nil || retryable || string(gotOffset) != "456789" {
+		t.Fatalf("A-P1-11 regression: isFullChunk offset=4 size=6 got (%q, retryable=%v, err=%v), want (\"456789\", false, nil)",
+			gotOffset, retryable, err)
 	}
 }

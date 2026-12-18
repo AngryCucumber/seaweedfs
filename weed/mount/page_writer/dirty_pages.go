@@ -3,7 +3,6 @@ package page_writer
 type DirtyPages interface {
 	AddPage(offset int64, data []byte, isSequential bool, tsNs int64)
 	FlushData() error
-	Truncate(size int64)
 	ReadDirtyDataAt(data []byte, startOffset int64, tsNs int64) (maxStop int64)
 	Destroy()
 	LockForRead(startOffset, stopOffset int64)

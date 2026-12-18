@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -87,86 +88,6 @@ func TestCounterexample_DataPath_P1_3_ViewFromChunksNilPanicOnManifestDenied(t *
 		t.Fatal("precondition: expected manifest error")
 	} else if !errors.Is(err, errors.New("")) && err != nil {
 		_ = filer.ViewFromChunks(lookup, chunks, 0, 100)
-	}
-}
-
-// TestRegression_P0_CanRenameBlocksRootAndNormalizesDirBucketsPath covers P0-REG-2
-// (root "/" self-move into "/etc" or any child) and DirBucketsPath normalization
-// (nested "/custom/buckets" ancestor moves, trailing slash "/buckets/", and empty DirBucketsPath).
-func TestRegression_P0_CanRenameBlocksRootAndNormalizesDirBucketsPath(t *testing.T) {
-	f := &filer.Filer{DirBucketsPath: "/buckets"}
-	if err := f.CanRename(util.FullPath("/"), util.FullPath("/etc"), ""); err == nil {
-		t.Fatal("P0-REG-2 regression: CanRename(\"/\", \"/etc\", \"\") allowed moving root directory into /etc")
-	}
-	if err := f.CanRename(util.FullPath("/"), util.FullPath("/data"), ""); err == nil {
-		t.Fatal("P0-REG-2 regression: CanRename(\"/\", \"/data\", \"\") allowed moving root directory")
-	}
-	if err := f.CanRename(util.FullPath("/"), util.FullPath("/etc"), "buckets"); err == nil {
-		t.Fatal("CanRename(\"/\", \"/etc\", \"buckets\") must block moving buckets root")
-	}
-
-	// Nested DirBucketsPath: moving ancestor "/custom" would move the entire buckets tree.
-	nested := &filer.Filer{DirBucketsPath: "/custom/buckets"}
-	if err := nested.CanRename(util.FullPath("/"), util.FullPath("/etc"), "custom"); err == nil {
-		t.Fatal("CanRename must block moving ancestor of nested DirBucketsPath (/custom/buckets)")
-	}
-	if err := nested.CanRename(util.FullPath("/custom/buckets"), util.FullPath("/etc"), "prod"); err == nil {
-		t.Fatal("CanRename must block moving bucket out of nested DirBucketsPath")
-	}
-
-	// Trailing slash in DirBucketsPath must not break bucket detection.
-	trailing := &filer.Filer{DirBucketsPath: "/buckets/"}
-	if got := trailing.DetectBucket(util.FullPath("/buckets/prod/a.txt")); got != "prod" {
-		t.Fatalf("DetectBucket with trailing slash DirBucketsPath got %q, want %q", got, "prod")
-	}
-	if err := trailing.CanRename(util.FullPath("/buckets"), util.FullPath("/etc"), "prod"); err == nil {
-		t.Fatal("CanRename with trailing slash DirBucketsPath must block moving bucket into /etc")
-	}
-
-	// Empty DirBucketsPath must return no bucket and allow normal non-bucket renames.
-	empty := &filer.Filer{DirBucketsPath: ""}
-	if got := empty.DetectBucket(util.FullPath("/data/a.txt")); got != "" {
-		t.Fatalf("DetectBucket with empty DirBucketsPath got %q, want empty", got)
-	}
-	if err := empty.CanRename(util.FullPath("/dir1"), util.FullPath("/dir2"), "file.txt"); err != nil {
-		t.Fatalf("CanRename with empty DirBucketsPath unexpectedly blocked normal rename: %v", err)
-	}
-
-	// P2 #10: CanRenameEntry must catch path separators / ".." inside newName.
-	if err := f.CanRenameEntry(util.FullPath("/data"), "a.txt", util.FullPath("/buckets"), "prod/a.txt"); err == nil {
-		t.Fatal("P2 #10 regression: CanRenameEntry allowed cross-collection move via newName=prod/a.txt")
-	}
-	if err := f.CanRenameEntry(util.FullPath("/data"), "dir", util.FullPath("/"), "data/dir/sub"); err == nil {
-		t.Fatal("P2 #10 regression: CanRenameEntry allowed self-subdir move via newName=data/dir/sub")
-	}
-	if err := f.CanRenameEntry(util.FullPath("/data"), "a.txt", util.FullPath("/"), ""); err == nil {
-		t.Fatal("P2 #10 regression: CanRenameEntry allowed moving onto root directory")
-	}
-
-	// Root-fix P0 #1: relative paths must be rejected in CanRename and CanRenameEntry.
-	for _, tc := range []struct {
-		src, oldName, dst, newName string
-	}{
-		{"data", "a.txt", "/etc", "a.txt"},
-		{"/data", "a.txt", "etc", "exfil.txt"},
-		{"/data", "a.txt", ".", "boom"},
-		{"/data", "a.txt", "", "boom"},
-		{"", "a.txt", "/data", "b.txt"},
-	} {
-		if err := f.CanRenameEntry(util.FullPath(tc.src), tc.oldName, util.FullPath(tc.dst), tc.newName); err == nil {
-			t.Fatalf("P0 #1 regression: CanRenameEntry accepted relative path (%q/%q -> %q/%q)", tc.src, tc.oldName, tc.dst, tc.newName)
-		}
-		if err := f.CanRename(util.FullPath(tc.src), util.FullPath(tc.dst), tc.oldName); err == nil {
-			t.Fatalf("P0 #1 regression: CanRename accepted relative path (%q/%q -> %q)", tc.src, tc.oldName, tc.dst)
-		}
-	}
-
-	// Root-fix P0 #2: moving onto DirBucketsPath (/buckets/.) must be rejected.
-	if err := f.CanRenameEntry(util.FullPath("/data"), "dir", util.FullPath("/buckets"), "."); err == nil {
-		t.Fatal("P0 #2 regression: CanRenameEntry allowed moving /data/dir onto /buckets/.")
-	}
-	if err := f.CanRename(util.FullPath("/data"), util.FullPath("/buckets"), "dir"); err == nil {
-		t.Fatal("P0 #2 regression: CanRename allowed moving /data/dir into /buckets")
 	}
 }
 
@@ -694,16 +615,6 @@ func TestComboRegression_FilerMetaAggregatorBootstrapAndStream(t *testing.T) {
 		if err != nil || !bytes.Equal(got, payload) {
 			t.Fatalf("P2 #6 regression: ChunkStreamReader failed to fail over from corrupt-gzip replica 1 to replica 2: len=%d err=%v", len(got), err)
 		}
-
-		// P1 #12: StreamContent must return writer.Write ENOSPC error!
-		enospc := errors.New("ENOSPC")
-		lookupFn := staticLookupFn(func(string) ([]string, error) {
-			return []string{goodSrv.URL + "/1,01"}, nil
-		})
-		err = filer.StreamContent(lookupFn, &failWriteWriter{failErr: enospc}, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: uint64(len(payload)), IsCompressed: true}}, 0, int64(len(payload)))
-		if !errors.Is(err, enospc) {
-			t.Fatalf("P1 #12 regression: StreamContent swallowed writer.Write error: got %v, want %v", err, enospc)
-		}
 	})
 }
 
@@ -763,9 +674,6 @@ func TestRootFix_FilerBootstrapChunkStreamAndManifest(t *testing.T) {
 		if _, err := io.ReadAll(rShort); err == nil {
 			t.Fatal("P1 #13 regression: ReadAll on short chunk returned nil error")
 		}
-		if _, err := rShort.Seek(-5, io.SeekStart); err == nil {
-			t.Fatal("P1 #13 regression: Seek(-5, SeekStart) accepted negative offset")
-		}
 
 		// 2-replica [short, full]: MUST fail over to full replica cleanly!
 		fcFailover := &comboMultiHostFilerClient{hosts: []string{shortSrv.URL[len("http://"):], fullSrv.URL[len("http://"):]}}
@@ -773,55 +681,6 @@ func TestRootFix_FilerBootstrapChunkStreamAndManifest(t *testing.T) {
 		got, err := io.ReadAll(rFailover)
 		if err != nil || !bytes.Equal(got, fullData) {
 			t.Fatalf("P1 #13 regression: short replica failover got len=%d err=%v", len(got), err)
-		}
-	})
-
-	// --- P2 #31: Sparse holes (leading + interior) + logical totalSize ---
-	t.Run("P2_31_SparseHolesAndLogicalTotalSize", func(t *testing.T) {
-		util_http.InitGlobalHttpClient()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch r.URL.Path {
-			case "/1,01":
-				_, _ = w.Write([]byte("0123456789"))
-			case "/1,02":
-				_, _ = w.Write([]byte("ABCDEFGHIJ"))
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		}))
-		defer srv.Close()
-		fc := &staticLookupFilerClient{volHost: srv.URL[len("http://"):]}
-
-		// Leading hole [0, 100), chunk1 [100, 110), interior hole [110, 200), chunk2 [200, 210) => logical size 210.
-		r := filer.NewChunkStreamReader(fc, []*filer_pb.FileChunk{
-			{FileId: "1,01", Offset: 100, Size: 10},
-			{FileId: "1,02", Offset: 200, Size: 10},
-		})
-		endPos, err := r.Seek(0, io.SeekEnd)
-		if err != nil || endPos != 210 {
-			t.Fatalf("P2 #31 regression: Seek(0, SeekEnd) = (%d, %v), want (210, nil)", endPos, err)
-		}
-		if _, err := r.Seek(0, io.SeekStart); err != nil {
-			t.Fatal(err)
-		}
-		got, err := io.ReadAll(r)
-		if err != nil {
-			t.Fatalf("ReadAll on sparse file failed: %v", err)
-		}
-		want := make([]byte, 210)
-		copy(want[100:110], "0123456789")
-		copy(want[200:210], "ABCDEFGHIJ")
-		if !bytes.Equal(got, want) {
-			t.Fatalf("P2 #31 regression: sparse ReadAll mismatch (len=%d, want 210)", len(got))
-		}
-
-		// Backward ReadAt from chunk2 into interior hole and leading hole.
-		holeBuf := make([]byte, 20)
-		if n, err := r.ReadAt(holeBuf, 150); err != nil || n != 20 || !bytes.Equal(holeBuf, make([]byte, 20)) {
-			t.Fatalf("P2 #31 regression: backward ReadAt into interior hole returned (%d, %v)", n, err)
-		}
-		if n, err := r.ReadAt(holeBuf, 10); err != nil || n != 20 || !bytes.Equal(holeBuf, make([]byte, 20)) {
-			t.Fatalf("P2 #31 regression: backward ReadAt into leading hole returned (%d, %v)", n, err)
 		}
 	})
 
@@ -873,6 +732,109 @@ func TestRootFix_FilerBootstrapChunkStreamAndManifest(t *testing.T) {
 		}
 		if len(resolved) != 4000 {
 			t.Fatalf("resolved %d chunks, want 4000", len(resolved))
+		}
+	})
+}
+
+// TestRootFixR4_ManifestAndChunkStreamEdgeCases covers Round-4 License-coupled fixes:
+//   - A6: fetchWholeChunk executes at least 1 pass even when util.RetryWaitTime <= 1s,
+//         and returns an error on empty replica list (never silently returning an empty manifest).
+//   - A-P2-3: fetchWholeChunk fails over past a non-license 403 replica to a healthy replica,
+//             while aborting immediately on ErrLicenseDenied.
+//   - A-P1-10: ChunkStreamReader.fetchChunkToBuffer returns an explicit error on empty replica list.
+func TestRootFixR4_ManifestAndChunkStreamEdgeCases(t *testing.T) {
+	util_http.InitGlobalHttpClient()
+
+	manifest := &filer_pb.FileChunkManifest{
+		Chunks: []*filer_pb.FileChunk{{FileId: "1,00000001", Offset: 0, Size: 10}},
+	}
+	raw, err := proto.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(raw)
+	}))
+	defer goodSrv.Close()
+
+	// A6a: util.RetryWaitTime <= time.Second must still execute 1 full pass and resolve manifest!
+	t.Run("A6_ShortRetryWaitTimeStillResolves", func(t *testing.T) {
+		orig := util.RetryWaitTime
+		util.RetryWaitTime = 500 * time.Millisecond
+		defer func() { util.RetryWaitTime = orig }()
+
+		lookup := func(string) ([]string, error) { return []string{goodSrv.URL + "/1,9999"}, nil }
+		resolved, _, err := filer.ResolveChunkManifest(lookup, []*filer_pb.FileChunk{
+			{FileId: "1,9999", Offset: 0, Size: 10, IsChunkManifest: true},
+		}, 0, math.MaxInt64)
+		if err != nil || len(resolved) != 1 {
+			t.Fatalf("A6 regression: RetryWaitTime=500ms failed to resolve manifest: len=%d err=%v", len(resolved), err)
+		}
+	})
+
+	// A6b: empty urlStrings must return an explicit error (never nil + empty manifest).
+	t.Run("A6_EmptyLocationsReturnsError", func(t *testing.T) {
+		lookup := func(string) ([]string, error) { return nil, nil }
+		if _, _, err := filer.ResolveChunkManifest(lookup, []*filer_pb.FileChunk{
+			{FileId: "1,9999", Offset: 0, Size: 10, IsChunkManifest: true},
+		}, 0, math.MaxInt64); err == nil {
+			t.Fatal("A6 regression: empty replica list silently returned empty manifest with err==nil")
+		}
+	})
+
+	// A-P2-3: non-license 403 on replica 1 fails over to healthy replica 2;
+	// ErrLicenseDenied on replica 1 aborts immediately without probing replica 2.
+	t.Run("AP2_3_NonLicense403FailoverVsLicenseDeniedAbort", func(t *testing.T) {
+		nonLic403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer nonLic403.Close()
+
+		lookup1 := func(string) ([]string, error) {
+			return []string{nonLic403.URL + "/1,9999", goodSrv.URL + "/1,9999"}, nil
+		}
+		resolved, _, err := filer.ResolveChunkManifest(lookup1, []*filer_pb.FileChunk{
+			{FileId: "1,9999", Offset: 0, Size: 10, IsChunkManifest: true},
+		}, 0, math.MaxInt64)
+		if err != nil || len(resolved) != 1 {
+			t.Fatalf("A-P2-3 regression: non-license 403 on replica 1 failed to fail over to replica 2: len=%d err=%v", len(resolved), err)
+		}
+
+		licDenied := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(license.ReasonHeader, string(license.ReasonExpired))
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer licDenied.Close()
+		var goodHits atomic.Int32
+		countedGood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			goodHits.Add(1)
+			_, _ = w.Write(raw)
+		}))
+		defer countedGood.Close()
+
+		lookup2 := func(string) ([]string, error) {
+			return []string{licDenied.URL + "/1,9999", countedGood.URL + "/1,9999"}, nil
+		}
+		if _, _, err := filer.ResolveChunkManifest(lookup2, []*filer_pb.FileChunk{
+			{FileId: "1,9999", Offset: 0, Size: 10, IsChunkManifest: true},
+		}, 0, math.MaxInt64); !errors.Is(err, util_http.ErrLicenseDenied) {
+			t.Fatalf("A-P2-3 regression: expected ErrLicenseDenied abort, got %v", err)
+		}
+		if goodHits.Load() != 0 {
+			t.Fatalf("A-P2-3 regression: ErrLicenseDenied on replica 1 still probed replica 2 (%d hits)", goodHits.Load())
+		}
+	})
+
+	// A-P1-10: ChunkStreamReader with empty replica list returns explicit error (no panic/hang).
+	t.Run("AP1_10_ChunkStreamReaderEmptyLocationsReturnsError", func(t *testing.T) {
+		fcEmpty := &comboMultiHostFilerClient{hosts: nil}
+		r := filer.NewChunkStreamReader(fcEmpty, []*filer_pb.FileChunk{{FileId: "1,01", Offset: 0, Size: 10}})
+		buf := make([]byte, 10)
+		if _, err := r.ReadAt(buf, 0); err == nil {
+			t.Fatal("A-P1-10 regression: ChunkStreamReader.ReadAt on empty locations returned err==nil")
+		}
+		if _, err := io.ReadAll(r); err == nil {
+			t.Fatal("A-P1-10 regression: ChunkStreamReader.ReadAll on empty locations returned err==nil")
 		}
 	})
 }

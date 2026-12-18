@@ -40,14 +40,9 @@ func (wfs *WFS) GetXAttr(cancel <-chan struct{}, header *fuse.InHeader, attr str
 		return 0, fuse.EINVAL
 	}
 
-	_, fh, entry, status := wfs.maybeReadEntry(header.NodeId)
+	_, _, entry, status := wfs.maybeReadEntry(header.NodeId)
 	if status != fuse.OK {
 		return 0, status
-	}
-	if fh != nil {
-		fh.entryLock.RLock()
-		defer fh.entryLock.RUnlock()
-		entry = fh.GetEntry().GetEntry()
 	}
 	if entry == nil {
 		return 0, fuse.ENOENT
@@ -120,11 +115,8 @@ func (wfs *WFS) SetXAttr(cancel <-chan struct{}, input *fuse.SetXAttrIn, attr st
 		return fuse.ENOENT
 	}
 	if fh != nil {
-		fhActiveLock := fh.wfs.fhLockTable.AcquireLock("SetXAttr", fh.fh, util.ExclusiveLock)
-		defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
 		fh.entryLock.Lock()
 		defer fh.entryLock.Unlock()
-		entry = fh.GetEntry().GetEntry()
 	}
 
 	if entry.Extended == nil {
@@ -161,14 +153,9 @@ func (wfs *WFS) ListXAttr(cancel <-chan struct{}, header *fuse.InHeader, dest []
 		return 0, fuse.Status(syscall.ENOTSUP)
 	}
 
-	_, fh, entry, status := wfs.maybeReadEntry(header.NodeId)
+	_, _, entry, status := wfs.maybeReadEntry(header.NodeId)
 	if status != fuse.OK {
 		return 0, status
-	}
-	if fh != nil {
-		fh.entryLock.RLock()
-		defer fh.entryLock.RUnlock()
-		entry = fh.GetEntry().GetEntry()
 	}
 	if entry == nil {
 		return 0, fuse.ENOENT

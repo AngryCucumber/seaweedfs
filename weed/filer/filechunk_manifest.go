@@ -2,6 +2,7 @@ package filer
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -109,14 +110,18 @@ func fetchWholeChunk(bytesBuffer *bytes.Buffer, lookupFileIdFn wdclient.LookupFi
 		glog.Errorf("operation LookupFileId %s failed, err: %v", fileId, err)
 		return err
 	}
+	if len(urlStrings) == 0 {
+		return fmt.Errorf("no locations found for manifest %s", fileId)
+	}
 	// Manifest chunks hold only chunk ids; the filer reads them with its
 	// internal read token (plan 1.4). Because the entire manifest is buffered
 	// and reset on retry, a mid-stream gzip error on one replica safely fails
 	// over to another replica even when the manifest exceeds 64 KiB.
-	var shouldRetry bool
-	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
+	for waitTime := time.Second; ; waitTime += waitTime / 2 {
+		anyRetryable := false
 		for _, urlString := range urlStrings {
 			bytesBuffer.Reset()
+			var shouldRetry bool
 			shouldRetry, err = util_http.ReadUrlAsStreamBufferedWithHeader(urlString+"?readDeleted=true", "", internalReadHeader(), cipherKey, isGzipped, true, 0, 0, func(data []byte) {
 				bytesBuffer.Write(data)
 			})
@@ -124,14 +129,19 @@ func fetchWholeChunk(bytesBuffer *bytes.Buffer, lookupFileIdFn wdclient.LookupFi
 				return nil
 			}
 			glog.V(0).Infof("read manifest %s from %s failed, err: %v", fileId, urlString, err)
-			if !shouldRetry {
+			if errors.Is(err, util_http.ErrLicenseDenied) {
 				return err
 			}
+			if shouldRetry {
+				anyRetryable = true
+			}
+		}
+		if !anyRetryable || waitTime >= util.RetryWaitTime {
+			return err
 		}
 		glog.V(0).Infof("retry reading manifest %s in %v", fileId, waitTime)
 		time.Sleep(waitTime)
 	}
-	return err
 }
 
 func fetchChunkRange(buffer []byte, lookupFileIdFn wdclient.LookupFileIdFunctionType, fileId string, cipherKey []byte, isGzipped bool, offset int64) (int, error) {
@@ -153,9 +163,6 @@ func retriedStreamFetchChunkData(writer io.Writer, urlStrings []string, jwt stri
 			var localProcessed int
 			var writeErr error
 			shouldRetry, err = util_http.ReadUrlAsStreamWithHeader(urlString+"?readDeleted=true", jwt, extraHeader, cipherKey, isGzipped, isFullChunk, offset, size, func(data []byte) {
-				if writeErr != nil {
-					return
-				}
 				if totalWritten > localProcessed {
 					toBeSkipped := totalWritten - localProcessed
 					if len(data) <= toBeSkipped {
@@ -170,12 +177,11 @@ func retriedStreamFetchChunkData(writer io.Writer, urlStrings []string, jwt stri
 				localProcessed += writtenCount
 				totalWritten += writtenCount
 			})
-			if writeErr != nil {
-				err = writeErr
-				shouldRetry = false
+			if !shouldRetry {
 				break
 			}
-			if !shouldRetry {
+			if writeErr != nil {
+				err = writeErr
 				break
 			}
 			if err != nil {

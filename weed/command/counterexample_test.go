@@ -441,29 +441,39 @@ func TestComboRegression_CommandPendingWatermarkSymlinkAndCanonicalPath(t *testi
 		t.Fatalf("P2 #7 regression: resolveFilerCatTarget(symlink->/dev/null) = (useTemp=%v, err=%v), want (false, nil)", useTempNull, nullErr)
 	}
 
-	// Root-fix P1 #23: multi-hop dangling symlink & symlink loop in resolveFilerCatTarget.
+	// Option 2A / A7: symlink loop, dangling symlink, trailing slash, missing parent/.. and empty path are rejected cleanly without clobbering links.
 	loopA := filepath.Join(dir, "cat-loopA")
 	loopB := filepath.Join(dir, "cat-loopB")
 	_ = os.Symlink(loopB, loopA)
 	_ = os.Symlink(loopA, loopB)
 	if _, _, lerr := resolveFilerCatTarget(loopA); lerr == nil {
-		t.Fatal("P1 #23 regression: resolveFilerCatTarget accepted symlink loop")
+		t.Fatal("A7 regression: resolveFilerCatTarget accepted symlink loop")
+	}
+	dangling := filepath.Join(dir, "cat-dangling")
+	_ = os.Symlink(filepath.Join(dir, "missing.bin"), dangling)
+	if _, _, derr := resolveFilerCatTarget(dangling); derr == nil {
+		t.Fatal("A7 regression: resolveFilerCatTarget accepted dangling symlink")
+	}
+	if _, useTempTrailing, terr := resolveFilerCatTarget(dangling + "/"); terr != nil || useTempTrailing {
+		t.Fatalf("A7 regression: trailing slash on symlink returned (useTemp=%v, err=%v), want (false, nil)", useTempTrailing, terr)
+	}
+	if _, _, nerr := resolveFilerCatTarget(dir + "/no-such-dir/../escape.bin"); nerr == nil {
+		t.Fatal("A7 regression: missing-dir/../escape.bin was not rejected")
+	}
+	if _, _, eerr := resolveFilerCatTarget(""); eerr == nil {
+		t.Fatal("A7 regression: empty target path was not rejected")
 	}
 	subReal := filepath.Join(dir, "real-sub")
-	subOther := filepath.Join(dir, "other-sub")
 	_ = os.MkdirAll(subReal, 0755)
-	_ = os.MkdirAll(subOther, 0755)
 	linkDir := filepath.Join(dir, "link-sub")
 	_ = os.Symlink(subReal, linkDir)
-	hop2 := filepath.Join(subReal, "hop2")
-	hop1 := filepath.Join(linkDir, "hop1")
-	_ = os.Symlink("../other-sub/out.bin", hop2)
-	_ = os.Symlink("hop2", hop1)
-	gotHop, hopTemp, hopErr := resolveFilerCatTarget(hop1)
-	wantOtherDir, _ := filepath.EvalSymlinks(subOther)
-	wantHop := filepath.Join(wantOtherDir, "out.bin")
-	if hopErr != nil || !hopTemp || gotHop != wantHop {
-		t.Fatalf("P1 #23 regression: 2-hop symlink inside symlinked dir = (%q, %v, %v), want (%q, true, nil)", gotHop, hopTemp, hopErr, wantHop)
+	viaSymDotDot := linkDir + "/../escape-real.bin"
+	gotDotDot, ddTemp, ddErr := resolveFilerCatTarget(viaSymDotDot)
+	if ddErr != nil || !ddTemp || gotDotDot != viaSymDotDot {
+		t.Fatalf("A7 regression: symlink-dir/../newfile returned (%q, %v, %v), want (%q, true, nil)", gotDotDot, ddTemp, ddErr, viaSymDotDot)
+	}
+	if gotDir := util.OutputTempDir(gotDotDot); gotDir != linkDir+"/.." {
+		t.Fatalf("A7 regression: OutputTempDir(%q) = %q, want %q", gotDotDot, gotDir, linkDir+"/..")
 	}
 
 	// P3 #11a: Remote gateway non-canonical mount paths ("/prefix//" vs "/prefix/.") recognized as same destination.

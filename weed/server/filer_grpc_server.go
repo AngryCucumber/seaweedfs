@@ -149,12 +149,17 @@ func (fs *FilerServer) CreateEntry(ctx context.Context, req *filer_pb.CreateEntr
 
 	resp = &filer_pb.CreateEntryResponse{}
 
+	if err := fs.licenseCheckHardLinkExempt(ctx, req.Directory, req.Entry.Name, nil, req.Entry); err != nil {
+		return nil, err
+	}
 	if req.Entry.ContentHidden {
 		if err := fs.licenseMergeHiddenContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, req.Entry); err != nil {
 			return nil, err
 		}
 	} else {
-		fs.licensePreserveLegacyContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, !req.OExcl, req.Entry)
+		if err := fs.licensePreserveLegacyContent(ctx, util.NewFullPath(req.Directory, req.Entry.Name), nil, !req.OExcl, req.Entry); err != nil {
+			return nil, err
+		}
 	}
 
 	chunks, garbage, err2 := fs.cleanupChunks(util.Join(req.Directory, req.Entry.Name), nil, req.Entry)
@@ -192,12 +197,17 @@ func (fs *FilerServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntr
 		return &filer_pb.UpdateEntryResponse{}, fmt.Errorf("not found %s: %v", fullpath, err)
 	}
 
+	if err := fs.licenseCheckHardLinkExempt(ctx, req.Directory, req.Entry.Name, entry, req.Entry); err != nil {
+		return nil, err
+	}
 	if req.Entry.ContentHidden {
 		if err := fs.licenseMergeHiddenContent(ctx, util.FullPath(fullpath), entry, req.Entry); err != nil {
 			return nil, err
 		}
 	} else {
-		fs.licensePreserveLegacyContent(ctx, util.FullPath(fullpath), entry, false, req.Entry)
+		if err := fs.licensePreserveLegacyContent(ctx, util.FullPath(fullpath), entry, false, req.Entry); err != nil {
+			return nil, err
+		}
 	}
 
 	chunks, garbage, err2 := fs.cleanupChunks(fullpath, entry, req.Entry)

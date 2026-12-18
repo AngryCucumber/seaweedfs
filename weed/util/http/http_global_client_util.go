@@ -86,10 +86,7 @@ func getAuthenticatedWithHeader(url, jwt string, header http.Header) ([]byte, bo
 		return nil, false, err
 	}
 	if response.StatusCode >= 400 {
-		if response.StatusCode == http.StatusNotFound {
-			return nil, true, fmt.Errorf("%s: %s: %w", url, response.Status, ErrNotFound)
-		}
-		retryable := response.StatusCode >= 499
+		retryable := response.StatusCode >= 500
 		return nil, retryable, fmt.Errorf("%s: %s", url, response.Status)
 	}
 
@@ -107,7 +104,7 @@ func getAuthenticatedWithHeader(url, jwt string, header http.Header) ([]byte, bo
 
 	b, err := io.ReadAll(reader)
 	if err != nil {
-		return nil, true, err
+		return nil, false, err
 	}
 	return b, false, nil
 }
@@ -460,17 +457,25 @@ func readEncryptedUrl(fileUrl, jwt string, header http.Header, cipherKey []byte,
 			return true, fmt.Errorf("unzip decrypt %s: %w", fileUrl, err)
 		}
 	}
-	if offset < 0 || size < 0 || offset > int64(len(decryptedData)) || size > len(decryptedData)-int(offset) {
+	if offset < 0 || size < 0 {
 		return true, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, offset+int64(size))
 	}
 	if isFullChunk {
-		// Only the first size bytes of a chunk truncated in place, as in
-		// ReadUrlAsStreamWithHeader.
-		if size > 0 && size < len(decryptedData) {
-			decryptedData = decryptedData[:size]
+		if offset > int64(len(decryptedData)) {
+			return true, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, offset+int64(size))
 		}
-		fn(decryptedData)
+		data := decryptedData[int(offset):]
+		// Only the first size bytes of a chunk truncated in place, as in
+		// ReadUrlAsStreamWithHeader. Oversized caller buffers return all
+		// available bytes, matching io.LimitReader on plaintext chunks.
+		if size > 0 && size < len(data) {
+			data = data[:size]
+		}
+		fn(data)
 	} else {
+		if offset > int64(len(decryptedData)) || size > len(decryptedData)-int(offset) {
+			return true, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, offset+int64(size))
+		}
 		fn(decryptedData[int(offset) : int(offset)+size])
 	}
 	return false, nil
@@ -556,7 +561,7 @@ func RetriedFetchChunkData(buffer []byte, urlStrings []string, cipherKey []byte,
 			if strings.Contains(urlString, "%") {
 				urlString = url.PathEscape(urlString)
 			}
-			shouldRetry, err = ReadUrlAsStreamBufferedWithHeader(urlString+"?readDeleted=true", "", nil, cipherKey, isGzipped, isFullChunk, offset, len(buffer), func(data []byte) {
+			shouldRetry, err = ReadUrlAsStream(urlString+"?readDeleted=true", cipherKey, isGzipped, isFullChunk, offset, len(buffer), func(data []byte) {
 				if n < len(buffer) {
 					x := copy(buffer[n:], data)
 					n += x

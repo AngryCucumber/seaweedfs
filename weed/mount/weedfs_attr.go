@@ -1,8 +1,6 @@
 package mount
 
 import (
-	"bytes"
-	"crypto/md5"
 	"os"
 	"syscall"
 	"time"
@@ -22,33 +20,15 @@ func (wfs *WFS) GetAttr(cancel <-chan struct{}, input *fuse.GetAttrIn, out *fuse
 	}
 
 	inode := input.NodeId
-	_, fh, entry, status := wfs.maybeReadEntry(inode)
+	_, _, entry, status := wfs.maybeReadEntry(inode)
 	if status == fuse.OK {
 		out.AttrValid = 1
-		if fh != nil {
-			fh.entryLock.RLock()
-			le := fh.GetEntry()
-			le.RLock()
-			if le.Entry != nil {
-				wfs.setAttrByPbEntry(&out.Attr, inode, le.Entry, true)
-			}
-			le.RUnlock()
-			fh.entryLock.RUnlock()
-		} else {
-			wfs.setAttrByPbEntry(&out.Attr, inode, entry, true)
-		}
+		wfs.setAttrByPbEntry(&out.Attr, inode, entry, true)
 		return status
 	} else {
 		if fh, found := wfs.fhMap.FindFileHandle(inode); found {
 			out.AttrValid = 1
-			fh.entryLock.RLock()
-			le := fh.GetEntry()
-			le.RLock()
-			if le.Entry != nil {
-				wfs.setAttrByPbEntry(&out.Attr, inode, le.Entry, true)
-			}
-			le.RUnlock()
-			fh.entryLock.RUnlock()
+			wfs.setAttrByPbEntry(&out.Attr, inode, fh.entry.GetEntry(), true)
 			out.Nlink = 0
 			return fuse.OK
 		}
@@ -74,67 +54,30 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 		// finds its record (ownCacheEvent).
 		fhActiveLock := fh.wfs.fhLockTable.AcquireLock("SetAttr", fh.fh, util.ExclusiveLock)
 		defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-		fh.entryLock.RLock()
-		le := fh.GetEntry()
-		le.RLock()
-		entry = le.Entry
-		wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry)
-		le.RUnlock()
-		fh.entryLock.RUnlock()
-		if wormEnforced {
-			return fuse.EPERM
-		}
-	} else {
-		if wormEnforced, _ := wfs.wormEnforcedForEntry(path, entry); wormEnforced {
-			return fuse.EPERM
-		}
-		if size, ok := input.GetSize(); ok && size > 0 && entry.ContentHidden {
-			// The entry comes from the meta cache, which may be older than a
-			// renewal: the filer is asked before the size changes, as a flush
-			// asks (8.24 item N5).
-			entry = wfs.refetchHiddenByPath(path, entry)
-		}
+		entry = fh.GetEntry().GetEntry()
+	} else if size, ok := input.GetSize(); ok && size > 0 && entry.ContentHidden {
+		// The entry comes from the meta cache, which may be older than a
+		// renewal: the filer is asked before the size changes, as a flush
+		// asks (8.24 item N5).
+		entry = wfs.refetchHiddenByPath(path, entry)
 	}
 	// The content of a remote-only file is cached before its size changes,
 	// so the change applies to it like to any chunked file.
-	if size, ok := input.GetSize(); ok {
-		if size > 0 {
-			if fh != nil {
-				if err := fh.cacheRemoteBeforeChange(); err != nil {
-					glog.Warningf("%v setattr: %v", path, err)
-					return fuse.EIO
-				}
-			} else if err := wfs.cacheRemoteEntry(path, entry); err != nil {
+	if size, ok := input.GetSize(); ok && size > 0 {
+		if fh != nil {
+			if err := fh.cacheRemoteBeforeChange(); err != nil {
 				glog.Warningf("%v setattr: %v", path, err)
 				return fuse.EIO
 			}
-		}
-		// Synchronize buffered dirty pages with truncation while holding
-		// fhActiveLock (ExclusiveLock) and before acquiring fh.entryLock:
-		// Truncate drains any in-flight uploaders and discards/trims writable
-		// pages at or beyond size so neither dirty pages nor late upload
-		// callbacks can resurrect truncated bytes.
-		if fh != nil && fh.dirtyPages != nil {
-			fh.entryLock.RLock()
-			currentSize := fh.GetEntry().FileSize()
-			fh.entryLock.RUnlock()
-			if size == 0 || size < currentSize {
-				fh.dirtyPages.Truncate(int64(size))
-			}
-		}
-	}
-	var entryLocked bool
-	unlockEntry := func() {
-		if entryLocked {
-			fh.entryLock.Unlock()
-			entryLocked = false
+			entry = fh.GetEntry().GetEntry()
+		} else if err := wfs.cacheRemoteEntry(path, entry); err != nil {
+			glog.Warningf("%v setattr: %v", path, err)
+			return fuse.EIO
 		}
 	}
 	if fh != nil {
 		fh.entryLock.Lock()
-		entryLocked = true
-		defer unlockEntry()
-		entry = fh.GetEntry().GetEntry()
+		defer fh.entryLock.Unlock()
 	}
 
 	wormEnforced, wormEnabled := wfs.wormEnforcedForEntry(path, entry)
@@ -171,60 +114,10 @@ func (wfs *WFS) SetAttr(cancel <-chan struct{}, input *fuse.SetAttrIn, out *fuse
 				fh.setTruncatedChunks(chunks)
 			}
 		}
-		// Inline content has no chunks to cut; resize and rehash it as well so
-		// neither truncation nor extension leaves stale bytes or stale MD5.
-		if len(entry.Content) > 0 {
-			if size == 0 {
-				entry.Content = nil
-				entry.Attributes.Md5 = nil
-			} else if size < uint64(len(entry.Content)) {
-				trimmed := make([]byte, size)
-				copy(trimmed, entry.Content[:size])
-				entry.Content = trimmed
-				if len(entry.Chunks) == 0 {
-					sum := md5.Sum(entry.Content)
-					entry.Attributes.Md5 = sum[:]
-				} else {
-					entry.Attributes.Md5 = nil
-				}
-			} else if size > uint64(len(entry.Content)) && size <= maxInlineExtendBytes {
-				if len(entry.Chunks) == 0 {
-					padded := make([]byte, size)
-					copy(padded, entry.Content)
-					entry.Content = padded
-					sum := md5.Sum(entry.Content)
-					entry.Attributes.Md5 = sum[:]
-				} else {
-					entry.Attributes.Md5 = nil
-				}
-			} else if size > maxInlineExtendBytes {
-				// Extending an inline file past maxInlineExtendBytes: promote
-				// the inline prefix to a regular chunk so trailing bytes form a
-				// standard sparse hole instead of leaving len(Content)<FileSize
-				// with a stale MD5.
-				inlineBytes := append([]byte(nil), entry.Content...)
-				tsNs := time.Now().UnixNano()
-				if fh != nil {
-					tsNs = fh.writeTsNs()
-				}
-				unlockEntry()
-				chunk, uploadErr := wfs.saveDataAsChunk(path)(bytes.NewReader(inlineBytes), path.Name(), 0, tsNs)
-				if uploadErr != nil {
-					glog.Warningf("%v setattr promote inline content: %v", path, uploadErr)
-					return fuse.EIO
-				}
-				if fh != nil {
-					fh.entryLock.Lock()
-					entryLocked = true
-					entry = fh.GetEntry().GetEntry()
-				}
-				entry.Content = nil
-				entry.Attributes.Md5 = nil
-				entry.Chunks = append(entry.Chunks, chunk)
-				if fh != nil {
-					fh.setTruncatedChunks(entry.Chunks)
-				}
-			}
+		// Inline content has no chunks to cut; truncate it as well, or the
+		// filer keeps serving the old bytes.
+		if size < uint64(len(entry.Content)) {
+			entry.Content = entry.Content[:size]
 		}
 		if size == 0 {
 			// Nothing of a remote object remains either: without this the

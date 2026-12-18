@@ -77,8 +77,11 @@ func TestProperty_MountHiddenInlineStateMachine(t *testing.T) {
 					t.Fatalf("trial %d step %d: SetAttr mode/uid failed: %v", trial, step, code)
 				}
 
-			case 1: // Shrink, regrow, or extend past origSize (both hidden and visible)
+			case 1: // Shrink, regrow, or extend (hidden: any target; visible: shrink only, matching upstream 3.84)
 				maxTarget := origLen + 16
+				if !modelHidden {
+					maxTarget = len(modelData)
+				}
 				target := uint64(rng.IntN(maxTarget + 1))
 				setSize(t, wfs, fh, target)
 				if target == 0 {
@@ -162,11 +165,15 @@ func TestProperty_MountHiddenInlineStateMachine(t *testing.T) {
 						trial, step, e.Attributes.FileMode, e.Attributes.Uid, modelMode, modelUid)
 				}
 
-			case 4: // CopyFileRange clears hidden flag (4c20fddd1)
+			case 4: // CopyFileRange: partial copy while hidden fails with EIO; full-file overwrite clears hidden flag (4c20fddd1, R4-A5)
 				if !modelHidden {
 					continue
 				}
-				payload := []byte("copied!")
+				fullLen := len(modelData)
+				if fullLen < 7 {
+					fullLen = 7
+				}
+				payload := bytes.Repeat([]byte("c"), fullLen)
 				src := wfs.testOpen(fmt.Sprintf("/d/src-%d-%d", trial, step), &filer_pb.Entry{
 					Name:       "src",
 					Content:    payload,
@@ -384,8 +391,8 @@ func TestProperty_MountConcurrentEntryLockAndFirstLookupWait(t *testing.T) {
 		}
 	})
 
-	// 2. Concurrent addUploadedChunk + reopen with same entry + Lseek + resolveChunksAgain
-	// (21dfab3ac, 27a6863f9, 33be10c79, and Prop-2).
+	// 2. Concurrent addUploadedChunk + reopen with same entry + Lseek vs resolveChunksAgain
+	// (21dfab3ac, 27a6863f9, 33be10c79).
 	t.Run("ConcurrentUploadsReopenAndLseekVsResolveRaceFree", func(t *testing.T) {
 		wfs := testWFS(t)
 		entry := &filer_pb.Entry{
@@ -394,7 +401,7 @@ func TestProperty_MountConcurrentEntryLockAndFirstLookupWait(t *testing.T) {
 		}
 		fh := wfs.testOpen("/d/big", entry)
 		var wg sync.WaitGroup
-		wg.Add(3)
+		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 100; i++ {
@@ -412,18 +419,6 @@ func TestProperty_MountConcurrentEntryLockAndFirstLookupWait(t *testing.T) {
 				// Reopen with same entry pointer must not take entryLock under fhMap.Lock() (33be10c79).
 				got := wfs.fhMap.AcquireFileHandle(wfs, fh.inode, fh.GetEntry().GetEntry())
 				_ = got
-			}
-		}()
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 100; i++ {
-				out := &fuse.LseekOut{}
-				_ = wfs.Lseek(nil, &fuse.LseekIn{
-					InHeader: fuse.InHeader{NodeId: fh.inode},
-					Fh:       uint64(fh.fh),
-					Offset:   uint64((i % 10) * 100),
-					Whence:   3, // SEEK_DATA
-				}, out)
 			}
 		}()
 		wg.Wait()

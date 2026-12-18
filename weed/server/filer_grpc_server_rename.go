@@ -29,10 +29,6 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	rawOldParent := util.FullPath(rawOldStr)
 	rawNewParent := util.FullPath(rawNewStr)
 
-	if err := fs.filer.CanRenameEntry(rawOldParent, req.OldName, rawNewParent, req.NewName); err != nil {
-		return nil, err
-	}
-
 	oldFull := util.FullPath(path.Clean(string(rawOldParent.Child(req.OldName))))
 	newFull := util.FullPath(path.Clean(string(rawNewParent.Child(req.NewName))))
 	oldDir, oldName := oldFull.DirAndName()
@@ -42,6 +38,10 @@ func (fs *FilerServer) AtomicRenameEntry(ctx context.Context, req *filer_pb.Atom
 	}
 	oldParent := util.FullPath(oldDir)
 	newParent := util.FullPath(newDir)
+
+	if err := fs.filer.CanRename(oldParent, newParent, oldName); err != nil {
+		return nil, err
+	}
 
 	ctx, err := fs.filer.BeginTransaction(ctx)
 	if err != nil {
@@ -85,10 +85,6 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	rawOldParent := util.FullPath(rawOldStr)
 	rawNewParent := util.FullPath(rawNewStr)
 
-	if err := fs.filer.CanRenameEntry(rawOldParent, req.OldName, rawNewParent, req.NewName); err != nil {
-		return err
-	}
-
 	oldFull := util.FullPath(path.Clean(string(rawOldParent.Child(req.OldName))))
 	newFull := util.FullPath(path.Clean(string(rawNewParent.Child(req.NewName))))
 	oldDir, oldName := oldFull.DirAndName()
@@ -98,6 +94,10 @@ func (fs *FilerServer) StreamRenameEntry(req *filer_pb.StreamRenameEntryRequest,
 	}
 	oldParent := util.FullPath(oldDir)
 	newParent := util.FullPath(newDir)
+
+	if err := fs.filer.CanRename(oldParent, newParent, oldName); err != nil {
+		return err
+	}
 
 	ctx := context.Background()
 

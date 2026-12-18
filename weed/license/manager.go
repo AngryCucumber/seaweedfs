@@ -526,6 +526,10 @@ func (m *Manager) tick() {
 		return
 	}
 	m.mu.Lock()
+	if !m.raft.IsLeader() || m.raft.Term() != term || m.reconciled.Load() != term+1 {
+		m.mu.Unlock()
+		return
+	}
 	if m.ledger.ExpireGrace(now) > 0 {
 		m.ledgerDirty = true
 	}
@@ -694,6 +698,10 @@ func (m *Manager) Import(raw []byte) (*ImportOutcome, error) {
 	if needWrite {
 		sf = m.buildStateFileLocked(m.clusterID, rawOf(nextCerts.Newest), rawOf(nextCerts.Prev), m.key, nextClock, led)
 		m.lastClockSave = m.timeNow()
+		// Invalidate diskRev BEFORE speculative writeFile so concurrent lock-free
+		// fast paths (ApplySync / ensureDurable) cannot treat uncommitted disk
+		// bytes as durable while persistMu is held.
+		m.diskRev = 0
 	}
 	m.mu.Unlock()
 

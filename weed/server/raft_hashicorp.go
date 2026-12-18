@@ -147,15 +147,24 @@ func (s *RaftServer) updatePeersWithContext(ctx context.Context) {
 	sort.Strings(toRemoveVoters)
 	toRemove := append(toRemoveNonvoters, toRemoveVoters...)
 
-	var toAdd []pb.ServerAddress
+	// Promote staying nonvoters FIRST (0 extra master slots needed and raises
+	// stayingVoters before any quota swap or leader abdication), then join
+	// brand-new peers.
+	var toPromote, toJoin []pb.ServerAddress
 	for _, peer := range s.peers {
 		peerName := string(peer)
 		if peerName == peerLeader || existingVoters[peerName] {
 			continue
 		}
-		toAdd = append(toAdd, peer)
+		if existingNonvoters[peerName] {
+			toPromote = append(toPromote, peer)
+		} else {
+			toJoin = append(toJoin, peer)
+		}
 	}
-	sort.Slice(toAdd, func(i, j int) bool { return string(toAdd[i]) < string(toAdd[j]) })
+	sort.Slice(toPromote, func(i, j int) bool { return string(toPromote[i]) < string(toPromote[j]) })
+	sort.Slice(toJoin, func(i, j int) bool { return string(toJoin[i]) < string(toJoin[j]) })
+	toAdd := append(toPromote, toJoin...)
 
 	_, leaderStays := s.peers[peerLeader]
 	hadAddFailure := false
@@ -220,26 +229,38 @@ func (s *RaftServer) updatePeersWithContext(ctx context.Context) {
 				}
 				if stayingVoters > 0 {
 					glog.V(0).Infof("removing old leader peer %s to free master slot for reachable %s", peerLeader, peerName)
-					_ = remove(peerLeader)
-					return
+					if rmErr := remove(peerLeader); rmErr == nil {
+						return
+					}
+					hadAddFailure = true
+					continue
 				}
 			}
 		}
 		if err != nil {
 			glog.Warningf("adding raft peer %s: %v", peerName, err)
 			hadAddFailure = true
+			// If a brand-new peer was added as a Raft nonvoter before probe/sync
+			// failed (e.g. below quota), remove the leaked nonvoter so it cannot
+			// occupy a master slot and starve subsequent healthy peers.
+			if !existingNonvoters[peerName] && !(errors.As(err, &le) && le.Code == license.CodeNodeLimitExceeded) {
+				_ = remove(peerName)
+			}
 			continue
 		}
 		delete(existingNonvoters, peerName)
 		existingVoters[peerName] = true
 	}
+	hadRemoveFailure := false
 	if !hadAddFailure {
 		for _, peer := range toRemove {
 			glog.V(0).Infof("removing old peer: %s", peer)
-			_ = remove(peer)
+			if rmErr := remove(peer); rmErr != nil {
+				hadRemoveFailure = true
+			}
 		}
 	}
-	if !hadAddFailure && !leaderStays {
+	if !hadAddFailure && !hadRemoveFailure && !leaderStays {
 		stayingVoters := 0
 		for v := range existingVoters {
 			if _, ok := s.peers[v]; ok {

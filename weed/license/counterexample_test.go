@@ -1723,3 +1723,278 @@ func TestRootFix_LicenseInvariants(t *testing.T) {
 		}
 	})
 }
+
+// TestRootFixR4_LicenseConcurrencyAndDurability covers Round-4 Step 1 fixes:
+//   - A1: replicateLedger persist error after failover never sets ledgerDirty on follower / forges new leader's term
+//   - A2: tick() ExpireGrace re-verifies leadership & term under m.mu before mutating ledger
+//   - A-P1-1: ApplySync fast path cannot bypass persistMu during speculative Import writeFile
+//   - A-P1-2: retryPromotions & RetryPromotion never resurrect a master removed by RemoveMaster during probePeer
+func TestRootFixR4_LicenseConcurrencyAndDurability(t *testing.T) {
+	// A1: replicateLedger ENOSPC + failover + ApplyLedgerSync(2/1) must not forge 2/2.
+	t.Run("A1_ReplicateLedgerPersistErrorNoCrossTermForgery", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		term1 := c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.m("m1").AdmitNode(NodeVolumeServer, "v1:8080", "i1"); err != nil {
+			t.Fatal(err)
+		}
+		origWrite := writeState
+		failEntered := make(chan struct{})
+		releaseFail := make(chan struct{})
+		var failOnce atomic.Bool
+		writeState = func(p string, s *stateFile) error {
+			if p == c.m("m1").stateFile && failOnce.CompareAndSwap(false, true) {
+				close(failEntered)
+				<-releaseFail
+				return errors.New("ENOSPC")
+			}
+			return origWrite(p, s)
+		}
+		defer func() { writeState = origWrite }()
+
+		c.m("m1").mu.Lock()
+		c.m("m1").lastLedgerSend = time.Time{}
+		c.m("m1").mu.Unlock()
+		c.m("m1").replicateLedger(term1)
+		<-failEntered
+
+		// Failover to m2 in term 2 while replicateLedger's persist() is blocked on
+		// writeState. Once writeState returns ENOSPC, m1 is already a follower in
+		// term 2, so replicateLedger MUST NOT set m.ledgerDirty=true (which would
+		// cause snapshotLedgerLocked / Ledger() to forge a higher version!).
+		c.mu.Lock()
+		c.leader = "m2"
+		c.term = term1 + 1
+		term2 := c.term
+		c.mu.Unlock()
+		close(releaseFail)
+		waitFor(t, "replicateLedger exits", func() bool {
+			c.m("m1").mu.Lock()
+			defer c.m("m1").mu.Unlock()
+			return !c.m("m1").ledgerSending
+		})
+		c.m("m1").mu.Lock()
+		dirty := c.m("m1").ledgerDirty
+		c.m("m1").mu.Unlock()
+		if dirty {
+			t.Fatalf("A1 regression: follower m1 set ledgerDirty=true after term-1 persist() error in term %d", term2)
+		}
+		if err := c.m("m1").ApplyLedgerSync(LeaderInfo{Address: "m2", Term: term2}, LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: term2, Revision: 1},
+			Entries:       []LedgerEntry{{Address: "v1:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true}},
+		}); err != nil {
+			t.Fatalf("ApplyLedgerSync (2,1): %v", err)
+		}
+		if got := c.m("m1").Ledger().LedgerVersion; got != (LedgerVersion{Term: term2, Revision: 1}) {
+			t.Fatalf("A1 regression: follower m1 Ledger() mutated version to %+v, want (2,1)", got)
+		}
+		// Leader m2 now pushes real (2,2) -> m1 MUST accept it!
+		if err := c.m("m1").ApplyLedgerSync(LeaderInfo{Address: "m2", Term: term2}, LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: term2, Revision: 2},
+			Entries: []LedgerEntry{
+				{Address: "v1:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true},
+				{Address: "v2:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true},
+			},
+		}); err != nil {
+			t.Fatalf("A1 regression: follower m1 forged term-2 version and rejected real (2,2): %v", err)
+		}
+	})
+
+	// A1 (commit branch): replicateLedger commit() failure after failover must not set ledgerDirty.
+	t.Run("A1_ReplicateLedgerCommitFailNoCrossTermForgery", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		term1 := c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.m("m1").AdmitNode(NodeVolumeServer, "v1:8080", "i1"); err != nil {
+			t.Fatal(err)
+		}
+		syncEntered := make(chan struct{})
+		releaseSync := make(chan struct{})
+		var hooked atomic.Bool
+		c.onLedgerSync = func(peer string) {
+			if hooked.CompareAndSwap(false, true) {
+				close(syncEntered)
+				<-releaseSync
+			}
+		}
+		defer func() { c.onLedgerSync = nil }()
+
+		c.m("m1").mu.Lock()
+		c.m("m1").lastLedgerSend = time.Time{}
+		c.m("m1").mu.Unlock()
+		c.m("m1").replicateLedger(term1)
+		<-syncEntered
+
+		// Failover to m2 in term 2, reject term-1 SyncLedger RPCs, and apply (2,1) to m1.
+		c.mu.Lock()
+		c.leader = "m2"
+		c.term = term1 + 1
+		term2 := c.term
+		c.mu.Unlock()
+		if err := c.m("m1").ApplyLedgerSync(LeaderInfo{Address: "m2", Term: term2}, LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: term2, Revision: 1},
+			Entries:       []LedgerEntry{{Address: "v1:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true}},
+		}); err != nil {
+			t.Fatalf("ApplyLedgerSync (2,1): %v", err)
+		}
+		close(releaseSync)
+		waitFor(t, "replicateLedger exits", func() bool {
+			c.m("m1").mu.Lock()
+			defer c.m("m1").mu.Unlock()
+			return !c.m("m1").ledgerSending
+		})
+		if got := c.m("m1").Ledger().LedgerVersion; got != (LedgerVersion{Term: term2, Revision: 1}) {
+			t.Fatalf("A1 commit-fail regression: follower m1 Ledger() mutated version to %+v, want (2,1)", got)
+		}
+	})
+
+	// A2: tick() ExpireGrace racing with failover must not forge new leader's term.
+	t.Run("A2_TickExpireGraceNoCrossTermForgery", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		term1 := c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		// Pause m1 inside tick() right after reading leadership by holding m.mu briefly,
+		// fail over to m2 in term 2, and apply an offline expired entry at (2,1).
+		c.m("m1").mu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.m("m1").tick()
+		}()
+		time.Sleep(15 * time.Millisecond)
+		c.mu.Lock()
+		c.leader = "m2"
+		c.term = term1 + 1
+		term2 := c.term
+		c.mu.Unlock()
+		c.m("m1").ledger = NewLedger([]LedgerEntry{{Address: "old:8080", Type: NodeVolumeServer, LastSeen: c.now.Load() - 100000, Online: false}})
+		c.m("m1").ledgerVer = LedgerVersion{Term: term2, Revision: 1}
+		c.m("m1").ledgerDirty = false
+		c.m("m1").mu.Unlock()
+		<-done
+
+		if err := c.m("m1").ApplyLedgerSync(LeaderInfo{Address: "m2", Term: term2}, LedgerSnapshot{
+			LedgerVersion: LedgerVersion{Term: term2, Revision: 2},
+			Entries:       []LedgerEntry{{Address: "fresh:8080", Type: NodeVolumeServer, LastSeen: c.now.Load(), Online: true}},
+		}); err != nil {
+			t.Fatalf("A2 regression: tick ExpireGrace forged term-2 version and rejected real (2,2): %v", err)
+		}
+	})
+
+	// A-P1-1: ApplySync fast path must wait for persistMu (and rollback) during speculative Import writeFile.
+	t.Run("AP1_1_ApplySyncFastPathSerializesBehindSpeculativeWrite", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2", "m3")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		st1 := c.m("m1").State()
+
+		origWrite := writeState
+		wroteSeq2 := make(chan struct{})
+		releaseImport := make(chan struct{})
+		var hooked atomic.Bool
+		writeState = func(p string, s *stateFile) error {
+			err := origWrite(p, s)
+			if p == c.m("m1").stateFile && hooked.CompareAndSwap(false, true) {
+				close(wroteSeq2)
+				<-releaseImport
+			}
+			return err
+		}
+		defer func() { writeState = origWrite }()
+
+		importDone := make(chan error, 1)
+		go func() {
+			_, err := c.m("m1").Import(certRaw(t, 2, withLimits(3, 10, 2)))
+			importDone <- err
+		}()
+		<-wroteSeq2
+
+		// Failover to m2 in term 2 while m1 still holds persistMu with uncommitted seq=2 on disk!
+		c.mu.Lock()
+		c.leader = "m2"
+		c.term++
+		term2 := c.term
+		c.mu.Unlock()
+
+		syncDone := make(chan error, 1)
+		go func() {
+			_, err := c.m("m1").ApplySync(LeaderInfo{Address: "m2", Term: term2}, st1)
+			syncDone <- err
+		}()
+		select {
+		case err := <-syncDone:
+			t.Fatalf("A-P1-1 regression: ApplySync fast path returned early (err=%v) while speculative seq=2 was still on disk!", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+		close(releaseImport)
+		if err := <-importDone; codeOf(err) != CodeNotLeader {
+			t.Fatalf("expected Import to abort with CodeNotLeader, got %v", err)
+		}
+		if err := <-syncDone; err != nil {
+			t.Fatalf("ApplySync after rollback failed: %v", err)
+		}
+		// Restart m1 and verify seq=1 (never aborted seq=2) is durable on disk.
+		c.start("m1", nil)
+		if got := c.m("m1").Status().Newest.Sequence; got != 1 {
+			t.Fatalf("A-P1-1 regression: restarted m1 loaded seq=%d, want 1", got)
+		}
+	})
+
+	// A-P1-2: RetryPromotion & retryPromotions never resurrect a master removed during probePeer.
+	t.Run("AP1_2_RetryPromotionNeverResurrectsRemovedMaster", func(t *testing.T) {
+		c := newFakeCluster(t, "m1", "m2")
+		c.startAll()
+		c.elect("m1")
+		if _, err := c.m("m1").Import(certRaw(t, 1, withLimits(3, 10, 2))); err != nil {
+			t.Fatal(err)
+		}
+		c.start("m3", nil)
+		c.setDown(true, "m3")
+		jCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		_ = c.m("m1").JoinMaster(jCtx, "m3", "m3", true)
+		cancel()
+		c.setDown(false, "m3")
+
+		// Block SyncLicense to m3 during probePeer, remove m3 via RemoveMaster, then release probePeer.
+		probeEntered := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var once atomic.Bool
+		c.onSync = func(peer string) {
+			if peer == "m3" && once.CompareAndSwap(false, true) {
+				close(probeEntered)
+				<-releaseProbe
+			}
+		}
+		defer func() { c.onSync = nil }()
+		retryDone := make(chan error, 1)
+		go func() {
+			retryDone <- c.m("m1").RetryPromotion(context.Background(), "m3")
+		}()
+		<-probeEntered
+		if err := c.m("m1").RemoveMaster(context.Background(), "m3", func() error {
+			return c.m("m1").raft.RemoveServer("m3")
+		}); err != nil {
+			t.Fatalf("RemoveMaster(m3): %v", err)
+		}
+		close(releaseProbe)
+		if err := <-retryDone; err != nil {
+			t.Fatalf("RetryPromotion returned unexpected error: %v", err)
+		}
+		mem, _ := c.m("m1").raft.Membership()
+		if mem.has("m3") {
+			t.Fatalf("A-P1-2 regression: RetryPromotion resurrected explicitly removed master m3! mem=%+v", mem)
+		}
+	})
+}

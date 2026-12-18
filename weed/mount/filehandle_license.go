@@ -364,3 +364,39 @@ func keptContent(content []byte, size, cut uint64) []byte {
 	copy(kept, content[:keepLen])
 	return kept
 }
+
+// checkPartialWriteHidden prevents a partial overwrite (Write or CopyFileRange
+// that does not replace [0, curSize)) from clearing ContentHidden and silently
+// zeroing untouched hidden inline bytes. It retries the filer once in case the
+// license renewed; if content is still hidden it returns ErrContentHidden, and
+// if real inline bytes were recovered it promotes them into dirtyPages so the
+// caller's clearing of entry.Content preserves untouched bytes.
+func (fh *FileHandle) checkPartialWriteHidden(offset, writeLen int64) error {
+	fh.entryLock.RLock()
+	e := fh.GetEntry().GetEntry()
+	hidden := e != nil && e.ContentHidden
+	var curSize int64
+	if e != nil && e.Attributes != nil {
+		curSize = int64(e.Attributes.FileSize)
+	}
+	fh.entryLock.RUnlock()
+	if !hidden || (offset == 0 && writeLen >= curSize) {
+		return nil
+	}
+	fh.maybeRetryRead()
+	fh.entryLock.RLock()
+	e = fh.GetEntry().GetEntry()
+	stillHidden := e != nil && e.ContentHidden
+	var recovered []byte
+	if !stillHidden && e != nil && len(e.Content) > 0 && (offset > 0 || writeLen < int64(len(e.Content))) {
+		recovered = append([]byte(nil), e.Content...)
+	}
+	fh.entryLock.RUnlock()
+	if stillHidden {
+		return filer_pb.ErrContentHidden
+	}
+	if len(recovered) > 0 {
+		fh.dirtyPages.AddPage(0, recovered, false, fh.writeTsNs())
+	}
+	return nil
+}

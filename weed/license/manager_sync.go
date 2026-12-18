@@ -168,6 +168,7 @@ func (m *Manager) reconcileLocked(ctx context.Context, term uint64) error {
 	}
 	sf := m.buildStateFileLocked(best.clusterID, newestToWrite, prevToWrite, best.key, nextClock, led)
 	m.lastClockSave = m.timeNow()
+	m.diskRev = 0
 	m.mu.Unlock()
 
 	if err := m.writeFile(sf); err != nil {
@@ -526,6 +527,10 @@ func (m *Manager) adoptAhead(states []State) {
 
 func (m *Manager) replicateLedger(term uint64) {
 	m.mu.Lock()
+	if !m.raft.IsLeader() || m.raft.Term() != term || m.reconciled.Load() != term+1 {
+		m.mu.Unlock()
+		return
+	}
 	if !(m.ledgerDirty || m.ledgerPending) || m.ledgerSending || m.timeNow().Sub(m.lastLedgerSend) < retryInterval {
 		m.mu.Unlock()
 		return
@@ -538,7 +543,9 @@ func (m *Manager) replicateLedger(term uint64) {
 			glog.Errorf("license: write %s: %v", m.stateFile, err)
 			m.mu.Lock()
 			m.ledgerSending = false
-			m.ledgerDirty = true
+			if m.ledgerVer == led.LedgerVersion && m.raft.IsLeader() && m.raft.Term() == term {
+				m.ledgerDirty = true
+			}
 			m.mu.Unlock()
 			return
 		}
@@ -552,7 +559,7 @@ func (m *Manager) replicateLedger(term uint64) {
 		case m.ledgerVer != led.LedgerVersion:
 		case ok:
 			m.ledgerPending = false
-		default:
+		case m.raft.IsLeader() && m.raft.Term() == term:
 			m.ledgerDirty = true
 			glog.Warningf("license: ledger %d/%d not confirmed by a voter majority, failed %v", led.Term, led.Revision, failed)
 		}
@@ -741,6 +748,7 @@ func (m *Manager) ApplySync(from LeaderInfo, in State) (State, error) {
 		}
 		sf = m.buildStateFileLocked(nextClusterID, newestToWrite, prevToWrite, nextKey, nextClock, led)
 		m.lastClockSave = m.timeNow()
+		m.diskRev = 0
 	}
 	m.mu.Unlock()
 
@@ -808,6 +816,7 @@ func (m *Manager) ApplyLedgerSync(from LeaderInfo, in LedgerSnapshot) error {
 		led := LedgerSnapshot{LedgerVersion: in.LedgerVersion, Entries: nextLedger.Entries()}
 		sf := m.buildStateFileLocked(m.clusterID, newest, prev, m.key, m.clock, led)
 		m.lastClockSave = m.timeNow()
+		m.diskRev = 0
 		m.mu.Unlock()
 
 		if err := m.writeFile(sf); err != nil {

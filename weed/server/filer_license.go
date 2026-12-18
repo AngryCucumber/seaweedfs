@@ -246,6 +246,39 @@ func setContentHiddenHeader(w http.ResponseWriter, hidden bool) {
 	}
 }
 
+// licenseCheckHardLinkExempt blocks binding an existing persisted HardLinkId
+// (whose shared KV blob holds content, chunks, or remote object data) into a
+// License-exempt path (/etc/*, /topics/*/*.offset, /topics/topic.conf) while
+// reads are denied, unless the caller is an internal cluster peer or the
+// exact path already referenced that same HardLinkId.
+func (fs *FilerServer) licenseCheckHardLinkExempt(ctx context.Context, dir, name string, pathExisting *filer.Entry, in *filer_pb.Entry) error {
+	if len(in.HardLinkId) == 0 || fs.licenseAllowRead() || licenseGrpcTokenValid(fs.license, ctx) {
+		return nil
+	}
+	if !licenseContentExempt(dir, name) {
+		return nil
+	}
+	fullpath := util.FullPath(path.Clean(dir + "/" + name))
+	if pathExisting == nil {
+		found, err := fs.filer.FindEntry(ctx, fullpath)
+		if err != nil && err != filer_pb.ErrNotFound {
+			return err
+		}
+		pathExisting = found
+	}
+	if pathExisting != nil && bytes.Equal(pathExisting.HardLinkId, in.HardLinkId) {
+		return nil
+	}
+	hlExisting, err := fs.hardLinkEntry(ctx, in.HardLinkId)
+	if err != nil {
+		return err
+	}
+	if hlExisting != nil && (len(hlExisting.Content) > 0 || len(hlExisting.GetChunks()) > 0 || hlExisting.Remote != nil) {
+		return status.Error(codes.PermissionDenied, "license: cannot hard-link hidden content into exempt path while reads are denied")
+	}
+	return nil
+}
+
 // licenseMergeHiddenContent applies the write rules of contract 5.3 to an
 // incoming entry that has content_hidden set. When in references an
 // already-persisted HardLinkId different from existing, the shared hard-link
@@ -278,15 +311,19 @@ func (fs *FilerServer) licenseMergeHiddenContent(ctx context.Context, fullpath u
 // content when appropriate (8.23 item M5 / 8.24 N4). When in references an
 // already-persisted HardLinkId, the shared hard-link KV blob takes precedence
 // over any unrelated entry currently at fullpath.
-func (fs *FilerServer) licensePreserveLegacyContent(ctx context.Context, fullpath util.FullPath, pathExisting *filer.Entry, lookupPath bool, in *filer_pb.Entry) {
+func (fs *FilerServer) licensePreserveLegacyContent(ctx context.Context, fullpath util.FullPath, pathExisting *filer.Entry, lookupPath bool, in *filer_pb.Entry) error {
 	if len(in.Content) != 0 || len(in.GetChunks()) != 0 || filer.FileSize(in) == 0 {
-		return
+		return nil
 	}
 	allowRead := fs.licenseAllowRead()
 	existing := pathExisting
 	fromDifferentHardLink := false
 	if len(in.HardLinkId) > 0 {
-		if hlFound, hlErr := fs.hardLinkEntry(ctx, in.HardLinkId); hlErr == nil && hlFound != nil {
+		hlFound, hlErr := fs.hardLinkEntry(ctx, in.HardLinkId)
+		if hlErr != nil {
+			return hlErr
+		}
+		if hlFound != nil {
 			if existing == nil && lookupPath {
 				if found, findErr := fs.filer.FindEntry(ctx, fullpath); findErr == nil {
 					existing = found
@@ -303,9 +340,37 @@ func (fs *FilerServer) licensePreserveLegacyContent(ctx context.Context, fullpat
 			existing = found
 		}
 	}
-	if existing != nil && licenseKeepsStoredContentWithMode(existing, in, allowRead && !fromDifferentHardLink) {
+	if existing == nil {
+		return nil
+	}
+	if fromDifferentHardLink {
+		if len(existing.Content) == 0 {
+			return nil
+		}
+		var inMd5 []byte
+		if in.Attributes != nil {
+			inMd5 = in.Attributes.Md5
+		}
+		if len(existing.GetChunks()) == 0 &&
+			filer.FileSize(in) == uint64(len(existing.Content)) &&
+			existing.Size() == uint64(len(existing.Content)) &&
+			proto.Equal(existing.Remote, in.RemoteEntry) &&
+			(len(inMd5) == 0 || bytes.Equal(existing.Md5, inMd5)) {
+			in.Content = existing.Content
+			if len(inMd5) == 0 && len(existing.Md5) > 0 && in.Attributes != nil {
+				in.Attributes.Md5 = existing.Md5
+			}
+			return nil
+		}
+		if !allowRead {
+			return status.Error(codes.FailedPrecondition, "license: "+string(license.CodeContentHidden))
+		}
+		return nil
+	}
+	if licenseKeepsStoredContentWithMode(existing, in, allowRead) {
 		in.Content = existing.Content
 	}
+	return nil
 }
 
 // hardLinkEntry returns the shared data of a hard link, or nil.
@@ -378,18 +443,26 @@ func licenseKeepsStoredContentWithMode(existing *filer.Entry, in *filer_pb.Entry
 		return false
 	}
 	md5Matched := len(existing.Md5) > 0 && bytes.Equal(existing.Md5, inMd5)
-	if allowRead && !md5Matched && !hasNonMtimeMetadataMutation(existing, in) {
-		// Under a valid license, if no non-Mtime metadata field changed and
-		// the caller did not echo the existing non-empty content MD5 (e.g. a
-		// POSIX sparse zero overwrite or ftruncate(0)+ftruncate(N) updating
-		// Mtime with empty Content), do not resurrect old inline bytes.
-		return false
+	if allowRead && !md5Matched {
+		// Under a valid license without matching content MD5:
+		// changing Crtime or dropping HardLinkId signals file replacement,
+		// not an in-place metadata edit (chmod/chown/setxattr), so never
+		// resurrect old inline bytes.
+		if len(existing.HardLinkId) > 0 && len(in.HardLinkId) == 0 {
+			return false
+		}
+		if in.Attributes != nil && in.Attributes.Crtime != 0 && in.Attributes.Crtime != existing.Crtime.Unix() {
+			return false
+		}
+		if !hasNonMtimeMetadataMutation(existing, in) {
+			return false
+		}
 	}
 	return true
 }
 
 func hasNonMtimeMetadataMutation(existing *filer.Entry, in *filer_pb.Entry) bool {
-	if !bytes.Equal(existing.HardLinkId, in.HardLinkId) ||
+	if (len(in.HardLinkId) > 0 && !bytes.Equal(existing.HardLinkId, in.HardLinkId)) ||
 		existing.HardLinkCounter != in.HardLinkCounter ||
 		existing.Quota != in.Quota ||
 		!equalExtendedMap(existing.Extended, in.Extended) {
@@ -408,9 +481,6 @@ func hasNonMtimeMetadataMutation(existing *filer.Entry, in *filer_pb.Entry) bool
 		existing.SymlinkTarget != attr.SymlinkTarget ||
 		existing.Rdev != attr.Rdev ||
 		!slices.Equal(existing.GroupNames, attr.GroupName) {
-		return true
-	}
-	if attr.Crtime != 0 && existing.Crtime.Unix() != attr.Crtime {
 		return true
 	}
 	return false

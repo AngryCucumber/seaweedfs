@@ -91,7 +91,8 @@ func isValidPeerHost(host string) bool {
 		return false
 	}
 	for i := 0; i < len(host); i++ {
-		if host[i] <= ' ' || host[i] >= 0x7f {
+		c := host[i]
+		if c <= ' ' || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
 			return false
 		}
 	}

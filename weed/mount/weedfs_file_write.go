@@ -45,10 +45,10 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		return 0, fuse.ENOENT
 	}
 
+	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
+
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
-
-	fh.dirtyPages.writerPattern.MonitorWriteAt(int64(in.Offset), int(in.Size))
 
 	entry := fh.GetEntry()
 	if entry == nil {
@@ -59,26 +59,29 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		glog.Warningf("write %s: %v", fh.FullPath(), err)
 		return 0, fuse.EIO
 	}
+	if err := fh.checkPartialWriteHidden(int64(in.Offset), int64(len(data))); err != nil {
+		glog.Warningf("write %s: %v", fh.FullPath(), err)
+		return 0, fuse.EIO
+	}
 	// Taken after the cache, whose chunks the written data must overwrite.
 	tsNs := fh.writeTsNs()
 
-	offset := int64(in.Offset)
-	fh.entryLock.Lock()
-	entry = fh.GetEntry()
 	entry.Content = nil
 	fh.clearHiddenContent(entry.GetEntry())
+	offset := int64(in.Offset)
 	entry.Attributes.FileSize = uint64(max(offset+int64(len(data)), int64(entry.Attributes.FileSize)))
-	if offset == 0 {
-		// detect mime type
-		fh.contentType = http.DetectContentType(data)
-	}
-	fh.dirtyMetadata = true
-	fh.entryLock.Unlock()
 	// glog.V(4).Infof("%v write [%d,%d) %d", fh.f.fullpath(), req.Offset, req.Offset+int64(len(req.Data)), len(req.Data))
 
 	fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
 
 	written = uint32(len(data))
+
+	if offset == 0 {
+		// detect mime type
+		fh.contentType = http.DetectContentType(data)
+	}
+
+	fh.dirtyMetadata = true
 
 	if IsDebugFileReadWrite {
 		// print("+")

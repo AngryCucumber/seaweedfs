@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
@@ -111,7 +110,7 @@ func runFilerCat(cmd *Command, args []string) bool {
 			outFile = f
 			return f, nil
 		}
-		f, err := os.CreateTemp(filepath.Dir(targetPath), ".filer-cat-*.tmp")
+		f, err := os.CreateTemp(util.OutputTempDir(targetPath), ".filer-cat-*.tmp")
 		if err != nil {
 			return nil, fmt.Errorf("open temp file for %s: %w", targetPath, err)
 		}

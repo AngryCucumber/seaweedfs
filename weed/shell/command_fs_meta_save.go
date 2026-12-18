@@ -84,7 +84,7 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 	var tmpFileName string
 	var openErr error
 	if useTemp {
-		dst, openErr = os.CreateTemp(filepath.Dir(targetPath), ".fs-meta-save-*.tmp")
+		dst, openErr = os.CreateTemp(util.OutputTempDir(targetPath), ".fs-meta-save-*.tmp")
 		if openErr != nil {
 			return fmt.Errorf("failed to create temp file for %s: %v", targetPath, openErr)
 		}

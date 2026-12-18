@@ -2,7 +2,6 @@ package filer
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -253,9 +252,7 @@ func doNewChunkStreamReader(lookupFileIdFn wdclient.LookupFileIdFunctionType, ch
 	var totalSize int64
 	for x := chunkViews.Front(); x != nil; x = x.Next {
 		chunk := x.Value
-		if end := chunk.ViewOffset + int64(chunk.ViewSize); end > totalSize {
-			totalSize = end
-		}
+		totalSize += int64(chunk.ViewSize)
 	}
 
 	return &ChunkStreamReader{
@@ -334,9 +331,6 @@ func (c *ChunkStreamReader) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekEnd:
 		offset = c.totalSize + offset
 	}
-	if offset < 0 {
-		return 0, errors.New("ChunkStreamReader.Seek: negative position")
-	}
 	if offset > c.totalSize {
 		err = io.ErrUnexpectedEOF
 	} else {
@@ -351,81 +345,36 @@ func insideChunk(offset int64, chunk *ChunkView) bool {
 	return chunk.ViewOffset <= offset && offset < chunk.ViewOffset+int64(chunk.ViewSize)
 }
 
-func (c *ChunkStreamReader) fillHole(offset, nextChunkStart int64) error {
-	const maxHoleBuf = 64 * 1024
-	holeLen := nextChunkStart - offset
-	if holeLen > maxHoleBuf {
-		holeLen = maxHoleBuf
-	}
-	c.buffer = make([]byte, holeLen)
-	c.bufferOffset = offset
-	c.chunk = ""
-	return nil
-}
-
 func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 	if c.initErr != nil {
 		return c.initErr
 	}
-	if offset < 0 {
-		return errors.New("ChunkStreamReader: negative offset")
-	}
-	if offset >= c.totalSize {
-		return io.EOF
-	}
-	// stay in the same chunk or synthesized hole
-	if len(c.buffer) > 0 && c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
+	// stay in the same chunk
+	if c.bufferOffset <= offset && offset < c.bufferOffset+int64(len(c.buffer)) {
 		return nil
 	}
 	// glog.V(2).Infof("c.chunkView: %v buffer:[%d,%d) offset:%d totalSize:%d", c.chunkView, c.bufferOffset, c.bufferOffset+int64(len(c.buffer)), offset, c.totalSize)
 
-	// Walk strictly backward or forward from c.chunkView based on the node's
-	// own ViewOffset (not stale c.bufferOffset), and only advance c.chunkView
-	// after fetchChunkToBuffer succeeds so a failed fetch (e.g. ErrLicenseDenied)
-	// never strands subsequent ReadAt calls on the wrong side of the list.
+	// find a possible chunk view
 	p := c.chunkView
-	if p == nil {
-		return io.EOF
-	}
-	if offset < p.Value.ViewOffset {
-		for p != nil {
-			chunk := p.Value
-			if insideChunk(offset, chunk) {
+	for p != nil {
+		chunk := p.Value
+		// glog.V(2).Infof("prepareBufferFor check chunk:[%d,%d)", chunk.ViewOffset, chunk.ViewOffset+int64(chunk.ViewSize))
+		if insideChunk(offset, chunk) {
+			if c.isBufferEmpty() || c.bufferOffset != chunk.ViewOffset {
 				if err = c.fetchChunkToBuffer(chunk); err != nil {
 					return err
 				}
 				c.chunkView = p
 				return nil
 			}
-			if offset >= chunk.ViewOffset+int64(chunk.ViewSize) {
-				if p.Next != nil {
-					c.chunkView = p.Next
-					return c.fillHole(offset, p.Next.Value.ViewOffset)
-				}
-				return io.EOF
-			}
-			if p.Prev == nil {
-				c.chunkView = p
-				return c.fillHole(offset, chunk.ViewOffset)
-			}
-			p = p.Prev
-		}
-		return io.EOF
-	}
-	for p != nil {
-		chunk := p.Value
-		if insideChunk(offset, chunk) {
-			if err = c.fetchChunkToBuffer(chunk); err != nil {
-				return err
-			}
-			c.chunkView = p
 			return nil
 		}
-		if offset < chunk.ViewOffset {
-			c.chunkView = p
-			return c.fillHole(offset, chunk.ViewOffset)
+		if offset < c.bufferOffset {
+			p = p.Prev
+		} else {
+			p = p.Next
 		}
-		p = p.Next
 	}
 
 	return io.EOF
@@ -437,9 +386,13 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return err
 	}
+	if len(urlStrings) == 0 {
+		return fmt.Errorf("no locations found for chunk %s", chunkView.FileId)
+	}
 	var buffer bytes.Buffer
 	var shouldRetry bool
 	for _, urlString := range urlStrings {
+		buffer.Reset()
 		// Used by chunk merge and metadata log replay inside the filer,
 		// so it carries the internal read token (plan 1.4). Because the whole
 		// chunk is buffered and reset on retry, a mid-stream gzip error on one
@@ -451,13 +404,11 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 			err = fmt.Errorf("short chunk read %s from %s: got %d, want %d", chunkView.FileId, urlString, buffer.Len(), chunkView.ViewSize)
 			shouldRetry = true
 		}
-		if !shouldRetry {
+		if err == nil {
 			break
 		}
-		if err != nil {
-			glog.V(1).Infof("read %s failed, err: %v", chunkView.FileId, err)
-			buffer.Reset()
-		} else {
+		glog.V(1).Infof("read %s failed, err: %v", chunkView.FileId, err)
+		if !shouldRetry {
 			break
 		}
 	}

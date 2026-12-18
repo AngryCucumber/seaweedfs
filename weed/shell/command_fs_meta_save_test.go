@@ -169,26 +169,22 @@ func TestRootFix_FsMetaSaveWriteErrorAndMultiHopSymlinks(t *testing.T) {
 		}
 	}
 
-	// P1 #23b: 2-hop dangling symlink hop1 -> hop2 -> final.meta creates final.meta preserving both links!
-	finalPath := filepath.Join(dir, "final.meta")
-	hop2 := filepath.Join(dir, "hop2")
-	hop1 := filepath.Join(dir, "hop1")
-	if err := os.Symlink("final.meta", hop2); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("hop2", hop1); err != nil {
+	// Option 2A / A7: dangling symlink & trailing-slash symlink fail cleanly without clobbering links!
+	dangling := filepath.Join(dir, "dangling.meta")
+	if err := os.Symlink(filepath.Join(dir, "never-created.meta"), dangling); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err := cmd.Do([]string{"-o", hop1, "/"}, env, &out); err != nil {
-		t.Fatalf("P1 #23b regression: 2-hop dangling symlink failed: %v", err)
+	if err := cmd.Do([]string{"-o", dangling, "/"}, env, &out); err == nil {
+		t.Fatal("A7 regression: dangling symlink unexpectedly succeeded")
 	}
-	for _, p := range []string{hop1, hop2} {
-		if fi, lerr := os.Lstat(p); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("P1 #23b regression: 2-hop dangling symlink clobbered %s", p)
-		}
+	if err := cmd.Do([]string{"-o", dangling + "/", "/"}, env, &out); err == nil {
+		t.Fatal("A7 regression: trailing slash on dangling symlink unexpectedly succeeded")
 	}
-	if fi, serr := os.Stat(finalPath); serr != nil || fi.Size() == 0 {
-		t.Fatalf("P1 #23b regression: final.meta missing or empty (err=%v)", serr)
+	if fi, lerr := os.Lstat(dangling); lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("A7 regression: dangling symlink was clobbered: err=%v", lerr)
+	}
+	if err := cmd.Do([]string{"-o", dir + "/no-such-dir/../escape.meta", "/"}, env, &out); err == nil {
+		t.Fatal("A7 regression: missing-dir/../escape.meta unexpectedly succeeded")
 	}
 }

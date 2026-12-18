@@ -171,16 +171,6 @@ func (sc *SwapFileChunk) WrittenSize() int64 {
 	return sc.usage.WrittenSize()
 }
 
-func (sc *SwapFileChunk) Truncate(size int64) {
-	sc.Lock()
-	defer sc.Unlock()
-
-	inner := size - int64(sc.logicChunkIndex)*sc.swapfile.chunkSize
-	if inner < sc.swapfile.chunkSize {
-		sc.usage.Truncate(inner)
-	}
-}
-
 func (sc *SwapFileChunk) SaveContent(saveFn SaveToStorageFunc) {
 	sc.RLock()
 	defer sc.RUnlock()

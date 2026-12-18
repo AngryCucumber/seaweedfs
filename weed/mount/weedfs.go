@@ -165,18 +165,20 @@ func (wfs *WFS) invalidateHandle(filePath util.FullPath, entry *filer_pb.Entry) 
 				return
 			}
 
-			// Recreate dirty pages and discard uncommitted metadata
+			// Recreate dirty pages
 			fh.dirtyPages.Destroy()
 			fh.dirtyPages = newPageWriter(fh, wfs.option.ChunkSizeLimit)
 
-			// Update handle entry and clear dirtyMetadata under entryLock so
-			// concurrent AcquireFileHandle/Lookup readers never race on either.
-			fh.entryLock.Lock()
-			fh.dirtyMetadata = false
-			if status == fuse.OK && fh.GetEntry().GetEntry() != newEntry {
-				fh.SetEntry(newEntry)
+			// Update handle entry. SetEntry replaces the entry and its
+			// chunk group, which uploads add to under the read lock
+			// (addUploadedChunk).
+			if status == fuse.OK {
+				fh.entryLock.Lock()
+				if fh.GetEntry().GetEntry() != newEntry {
+					fh.SetEntry(newEntry)
+				}
+				fh.entryLock.Unlock()
 			}
-			fh.entryLock.Unlock()
 		}
 	}
 }
@@ -192,19 +194,11 @@ func (wfs *WFS) maybeReadEntry(inode uint64) (path util.FullPath, fh *FileHandle
 	}
 	var found bool
 	if fh, found = wfs.fhMap.FindFileHandle(inode); found {
-		fh.entryLock.RLock()
-		entry = fh.GetEntry().GetEntry()
-		needAttr := entry != nil && entry.Attributes == nil
-		fh.entryLock.RUnlock()
-		if needAttr {
-			fh.entryLock.Lock()
-			entry = fh.UpdateEntry(func(e *filer_pb.Entry) {
-				if e != nil && e.Attributes == nil {
-					e.Attributes = &filer_pb.FuseAttributes{}
-				}
-			})
-			fh.entryLock.Unlock()
-		}
+		entry = fh.UpdateEntry(func(entry *filer_pb.Entry) {
+			if entry != nil && fh.entry.Attributes == nil {
+				entry.Attributes = &filer_pb.FuseAttributes{}
+			}
+		})
 	} else {
 		entry, status = wfs.maybeLoadEntry(path)
 	}

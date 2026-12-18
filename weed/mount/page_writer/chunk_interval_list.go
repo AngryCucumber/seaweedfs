@@ -65,28 +65,6 @@ func (list *ChunkWrittenIntervalList) WrittenSize() (writtenByteCount int64) {
 	return
 }
 
-// Truncate discards or trims all written intervals at or beyond stopOffset.
-func (list *ChunkWrittenIntervalList) Truncate(stopOffset int64) {
-	if stopOffset <= 0 {
-		list.head.next = list.tail
-		list.tail.prev = list.head
-		return
-	}
-	for t := list.head.next; t != list.tail; t = t.next {
-		if t.StartOffset >= stopOffset {
-			t.prev.next = list.tail
-			list.tail.prev = t.prev
-			return
-		}
-		if t.stopOffset > stopOffset {
-			t.stopOffset = stopOffset
-			t.next = list.tail
-			list.tail.prev = t
-			return
-		}
-	}
-}
-
 func (list *ChunkWrittenIntervalList) addInterval(interval *ChunkWrittenInterval) {
 
 	//t := list.head

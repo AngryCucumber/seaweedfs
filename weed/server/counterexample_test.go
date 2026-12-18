@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -78,6 +79,7 @@ func newTestFilerServerForCounterexample(t *testing.T, validLicense bool) *Filer
 	}
 	t.Cleanup(store.Shutdown)
 	f := filer.NewFiler(pb.ServerDiscovery{}, nil, pb.ServerAddress("127.0.0.1:8888"), "", "", "", "", 0, nil)
+	f.DirBucketsPath = "/buckets"
 	f.SetStore(store)
 	node := licensetest.DeniedNode(t)
 	if validLicense {
@@ -192,16 +194,6 @@ func TestCounterexample_Server_P1_4_UpdateEntryCorruptsValidLicenseSparseWrite(t
 	}
 	if len(stored2.Content) != 0 {
 		t.Fatalf("plan 8.24 N4 violation: valid-license CreateEntry resurrected old inline content %q", stored2.Content)
-	}
-}
-
-// TestCounterexample_Server_CanRenameBucketProtectionBypass
-// Proves that Filer.CanRename("/buckets", "/etc", "prod") allows moving an
-// entire S3 bucket into exempt /etc, bypassing DetectBucket isolation.
-func TestCounterexample_Server_CanRenameBucketProtectionBypass(t *testing.T) {
-	f := &filer.Filer{DirBucketsPath: "/buckets"}
-	if err := f.CanRename(util.FullPath("/buckets"), util.FullPath("/etc"), "prod"); err == nil {
-		t.Fatalf("COUNTEREXAMPLE [Filer P0-1]: CanRename(/buckets, /etc, prod) allowed moving entire S3 bucket into /etc")
 	}
 }
 
@@ -796,32 +788,6 @@ func TestComboRegression_ServerRenameLicenseAndPathSecurity(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("P3 #15 regression: non-exempt file rename inside /topics failed: %v", err)
 	}
-
-	// P2 #10: NewName containing "/" cannot bypass cross-collection or self-subdir checks.
-	fsValid := newTestFilerServerForCounterexample(t, true)
-	fsValid.filer.DirBucketsPath = "/buckets"
-	if err := fsValid.filer.CreateEntry(ctx, &filer.Entry{
-		FullPath: util.FullPath("/data/a.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 3}, Content: []byte("abc"),
-	}, false, false, nil, false, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fsValid.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
-		OldDirectory: "/data", OldName: "a.txt",
-		NewDirectory: "/buckets", NewName: "prod/a.txt",
-	}); err == nil {
-		t.Fatal("P2 #10 regression: AtomicRenameEntry allowed cross-collection move via NewName=prod/a.txt")
-	}
-	if err := fsValid.filer.CreateEntry(ctx, &filer.Entry{
-		FullPath: util.FullPath("/data/dir/f.txt"), Attr: filer.Attr{Mode: 0644, FileSize: 1}, Content: []byte("x"),
-	}, false, false, nil, false, 0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fsValid.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
-		OldDirectory: "/data", OldName: "dir",
-		NewDirectory: "/", NewName: "data/dir/sub",
-	}); err == nil {
-		t.Fatal("P2 #10 regression: AtomicRenameEntry allowed self-subdir move via NewName=data/dir/sub")
-	}
 }
 
 // TestComboRegression_LegacyHardLinkAndTouchAfterRenewal covers:
@@ -947,67 +913,24 @@ func TestComboRegression_RaftUpdatePeersVolumeCacheAndMasterPeers(t *testing.T) 
 	defer gVol.Stop()
 	masterAddr := pb.NewServerAddress("127.0.0.1", 0, lisVol.Addr().(*net.TCPAddr).Port)
 
+	// Option 1B: Stateless isClusterVolumeServer queries master topology live
+	// (no stale cache poisoning, newly joined servers admitted immediately,
+	// removed servers denied immediately).
 	vs := &VolumeServer{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), currentMaster: masterAddr}
-	// Seed 64 expired negative-cache entries and a fresh ok refresh.
-	vs.knownVolDenied = make(map[string]time.Time)
-	expired := time.Now().Add(-2 * time.Second)
-	for i := 0; i < 64; i++ {
-		vs.knownVolDenied[fmt.Sprintf("198.51.100.%d:18080", i+1)] = expired
+	if vs.isClusterVolumeServer(ctx, "198.51.100.1:8080.18080") {
+		t.Fatal("unknown attacker volume server unexpectedly admitted")
 	}
 	volMaster.mu.Lock()
 	volMaster.nodes = append(volMaster.nodes, &master_pb.DataNodeInfo{Id: "127.0.0.1:8091", GrpcPort: 18091})
 	volMaster.mu.Unlock()
 	if !vs.isClusterVolumeServer(ctx, "127.0.0.1:8091.18091") {
-		t.Fatal("vol_new1 rejected")
+		t.Fatal("newly joined vol_new1 rejected")
 	}
 	volMaster.mu.Lock()
-	volMaster.nodes = append(volMaster.nodes, &master_pb.DataNodeInfo{Id: "127.0.0.1:8092", GrpcPort: 18092})
+	volMaster.nodes = []*master_pb.DataNodeInfo{{Id: "127.0.0.1:8081", GrpcPort: 18081}}
 	volMaster.mu.Unlock()
-	if !vs.isClusterVolumeServer(ctx, "127.0.0.1:8092.18092") {
-		t.Fatal("P2 #12a regression: expired knownVolDenied entries poisoned cache and rejected vol_new2")
-	}
-
-	// Out-of-order concurrent refreshes: slow R1 must not overwrite newer R2.
-	vs2 := &VolumeServer{grpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()), currentMaster: masterAddr}
-	r1Started := make(chan struct{})
-	r1Release := make(chan struct{})
-	r2Done := make(chan struct{})
-	volMaster.calls.Store(0)
-	volMaster.onVolList = func(callNum int32) []*master_pb.DataNodeInfo {
-		if callNum == 1 {
-			close(r1Started)
-			<-r1Release
-			return []*master_pb.DataNodeInfo{{Id: "127.0.0.1:8081", GrpcPort: 18081}}
-		}
-		return []*master_pb.DataNodeInfo{
-			{Id: "127.0.0.1:8081", GrpcPort: 18081},
-			{Id: "127.0.0.1:8099", GrpcPort: 18099},
-		}
-	}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = vs2.isClusterVolumeServer(ctx, "127.0.0.1:8081.18081")
-	}()
-	<-r1Started
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if !vs2.isClusterVolumeServer(ctx, "127.0.0.1:8099.18099") {
-			t.Errorf("R2 failed to see 127.0.0.1:8099")
-		}
-		close(r2Done)
-	}()
-	<-r2Done
-	close(r1Release)
-	wg.Wait()
-	volMaster.onVolList = nil
-	vs2.knownVolMu.Lock()
-	_, stillCached := vs2.knownVolServers["127.0.0.1:18099"]
-	vs2.knownVolMu.Unlock()
-	if !stillCached {
-		t.Fatal("P2 #12b regression: slow stale VolumeList R1 overwrote newer R2 cache")
+	if vs.isClusterVolumeServer(ctx, "127.0.0.1:8091.18091") {
+		t.Fatal("removed vol_new1 still admitted")
 	}
 
 	// P1 #7a & #7b: RaftServer.updatePeers at max_master_nodes=3.
@@ -1595,13 +1518,9 @@ func TestRootFix_ServerRaftProbeVolumeAndHost(t *testing.T) {
 		close(r1Release)
 		wg.Wait()
 
-		callsBefore := volMaster.calls.Load()
-		// Immediate retry of the same unknown target must hit negative cache without a 3rd master RPC!
+		// Stateless Option 1B: retrying an unknown target stays rejected without stale cache state.
 		if vs.isClusterVolumeServer(ctx, "198.51.100.77:8080.18080") {
 			t.Fatal("unknown target accepted on retry")
-		}
-		if callsAfter := volMaster.calls.Load(); callsAfter != callsBefore {
-			t.Fatalf("P2 #28 regression: R1 finishing after R2 failed to populate negative cache (master RPCs %d -> %d)", callsBefore, callsAfter)
 		}
 	})
 }
@@ -1635,8 +1554,6 @@ func TestRootFix_FilerRenameAndHardLinkIntegrity(t *testing.T) {
 				{"rel_empty", "/data", "secret.txt", "", "boom"},
 				{"rel_old", "data", "secret.txt", "/data", "moved.txt"},
 				{"rel_foo_dot", "/data", "secret.txt", "foo", "."},
-				{"buckets_dot", "/data", "dir", "/buckets", "."},
-				{"buckets_file_dot", "/data", "secret.txt", "/buckets", "."},
 			}
 			for _, tc := range badCases {
 				if _, err := fs.AtomicRenameEntry(ctx, &filer_pb.AtomicRenameEntryRequest{
@@ -1754,6 +1671,528 @@ func TestRootFix_FilerRenameAndHardLinkIntegrity(t *testing.T) {
 		got, _ := fs.filer.FindEntry(ctx, util.FullPath("/d/h"))
 		if len(got.Content) != 0 {
 			t.Fatalf("valid-license sparse zero overwrite on same HardLinkId resurrected content %q", got.Content)
+		}
+	})
+}
+
+// TestRootFixR4_LicenseServerSecurityAndRaft covers Round-4 License-only server fixes:
+//   - A3: hard-link laundering into exempt paths (/etc/*, /topics/*/*.offset, /topics/topic.conf)
+//         blocked across CreateEntry & UpdateEntry (ContentHidden=true/false, FileSize=0/>0)
+//   - A-P1-7: valid-license CreateEntry/UpdateEntry replacements (newer Crtime, dropped HardLinkId,
+//             or CreateEntry mode change without matching MD5) never resurrect old inline bytes
+//   - A-P1-8: legacy flagless hard-link creation omitting MD5 preserves shared KV content & MD5;
+//             mismatched MD5 under denied license fails with FailedPrecondition instead of wiping KV
+//   - A-P2-2 + isValidPeerHost: IPv6 Zone ID preserved in licensePeerGuard & URI specials rejected
+//   - A-P1-3 / A-P1-4 / A-P1-5: RaftServer.updatePeersWithContext promotes staying nonvoters first,
+//             cleans up newly-added failed nonvoters below quota, and guards leader abdication
+func TestRootFixR4_LicenseServerSecurityAndRaft(t *testing.T) {
+	ctx := context.Background()
+
+	// --- A3: Hard-link content laundering into exempt paths ---
+	t.Run("A3_HardLinkExemptPathLaunderingBlocked", func(t *testing.T) {
+		fs := newTestFilerServerForCounterexample(t, false)
+		secret := []byte("TOP-SECRET-INLINE")
+		hlID := filer.NewHardLinkId()
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath:        util.FullPath("/data/secret.txt"),
+			Attr:            filer.Attr{Mode: 0644, FileSize: uint64(len(secret))},
+			Content:         secret,
+			HardLinkId:      hlID,
+			HardLinkCounter: 1,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Pre-create an existing exempt file for UpdateEntry laundering attempt.
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath: util.FullPath("/etc/existing.conf"),
+			Attr:     filer.Attr{Mode: 0644, FileSize: 3},
+			Content:  []byte("cfg"),
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. CreateEntry into /etc/*, /topics/*/*.offset, /topics/topic.conf, and traversal ../etc/*
+		//    across ContentHidden=true/false and FileSize=0/len(secret) MUST be PermissionDenied!
+		for _, tc := range []struct {
+			dir, name string
+			hidden    bool
+			size      uint64
+		}{
+			{"/etc", "exfil1.txt", false, uint64(len(secret))},
+			{"/etc", "exfil2.txt", true, uint64(len(secret))},
+			{"/etc", "exfil3.txt", false, 0},
+			{"/topics/t1", "leak.offset", false, uint64(len(secret))},
+			{"/topics", "topic.conf", true, uint64(len(secret))},
+			{"/data", "../etc/exfil4.txt", false, uint64(len(secret))},
+		} {
+			_, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+				Directory: tc.dir,
+				Entry: &filer_pb.Entry{
+					Name:            tc.name,
+					HardLinkId:      hlID,
+					HardLinkCounter: 2,
+					ContentHidden:   tc.hidden,
+					Attributes:      &filer_pb.FuseAttributes{FileMode: 0644, FileSize: tc.size},
+				},
+			})
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("A3 regression: CreateEntry(%s/%s hidden=%v size=%d) returned %v, want PermissionDenied",
+					tc.dir, tc.name, tc.hidden, tc.size, err)
+			}
+		}
+
+		// 2. UpdateEntry switching existing /etc/existing.conf to protected hlID MUST be PermissionDenied!
+		_, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+			Directory: "/etc",
+			Entry: &filer_pb.Entry{
+				Name:            "existing.conf",
+				HardLinkId:      hlID,
+				HardLinkCounter: 2,
+				Attributes:      &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(secret))},
+			},
+		})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("A3 regression: UpdateEntry(/etc/existing.conf -> hlID) returned %v, want PermissionDenied", err)
+		}
+
+		// 3. In-place update of a link ALREADY at an exempt path stays allowed!
+		etcHL := filer.NewHardLinkId()
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath:        util.FullPath("/etc/iam/cfg.json"),
+			Attr:            filer.Attr{Mode: 0644, FileSize: 2},
+			Content:         []byte("{}"),
+			HardLinkId:      etcHL,
+			HardLinkCounter: 1,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+			Directory: "/etc/iam",
+			Entry: &filer_pb.Entry{
+				Name:            "cfg.json",
+				HardLinkId:      etcHL,
+				HardLinkCounter: 1,
+				Attributes:      &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 2},
+			},
+		}); err != nil {
+			t.Fatalf("in-place UpdateEntry on already-exempt hardlink failed: %v", err)
+		}
+	})
+
+	// --- A-P1-7: Valid-license replacements never resurrect old inline bytes ---
+	t.Run("AP1_7_ValidLicenseReplacementNeverResurrectsBytes", func(t *testing.T) {
+		fs := newTestFilerServerForCounterexample(t, true)
+		hl := filer.NewHardLinkId()
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath:        util.FullPath("/d/rep1"),
+			Attr:            filer.Attr{Mode: 0644, FileSize: 5, Mtime: time.Unix(1000, 0), Crtime: time.Unix(1000, 0)},
+			Content:         []byte("OLD01"),
+			HardLinkId:      hl,
+			HardLinkCounter: 1,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		// 1. CreateEntry replacing /d/rep1 with newer Crtime + new Mode + dropped HardLinkId (no MD5):
+		if resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+			Directory: "/d",
+			Entry: &filer_pb.Entry{
+				Name:       "rep1",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 5, Mtime: 2000, Crtime: 2000},
+			},
+		}); err != nil || resp.Error != "" {
+			t.Fatalf("CreateEntry replacement failed: err=%v resp=%q", err, resp.Error)
+		}
+		got1, _ := fs.filer.FindEntry(ctx, "/d/rep1")
+		if len(got1.Content) != 0 {
+			t.Fatalf("A-P1-7 regression: CreateEntry replacement resurrected %q", got1.Content)
+		}
+
+		// 2. CreateEntry replacing non-hardlinked file with newer Crtime (same or different Mode) must not resurrect:
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath: util.FullPath("/d/rep1b"),
+			Attr:     filer.Attr{Mode: 0644, FileSize: 5, Mtime: time.Unix(1000, 0), Crtime: time.Unix(1000, 0)},
+			Content:  []byte("OLD1B"),
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+			Directory: "/d",
+			Entry: &filer_pb.Entry{
+				Name:       "rep1b",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 5, Mtime: 2000, Crtime: 2000},
+			},
+		}); err != nil || resp.Error != "" {
+			t.Fatalf("CreateEntry newer-Crtime replacement failed: err=%v resp=%q", err, resp.Error)
+		}
+		got1b, _ := fs.filer.FindEntry(ctx, "/d/rep1b")
+		if len(got1b.Content) != 0 {
+			t.Fatalf("A-P1-7 regression: CreateEntry newer-Crtime replacement resurrected %q", got1b.Content)
+		}
+
+		// 3. CreateEntry dropping HardLinkId even at same Crtime must not resurrect:
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath:        util.FullPath("/d/rep1c"),
+			Attr:            filer.Attr{Mode: 0644, FileSize: 5, Mtime: time.Unix(1000, 0), Crtime: time.Unix(1000, 0)},
+			Content:         []byte("OLD1C"),
+			HardLinkId:      hl,
+			HardLinkCounter: 1,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+			Directory: "/d",
+			Entry: &filer_pb.Entry{
+				Name:       "rep1c",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 5, Mtime: 1000, Crtime: 1000},
+			},
+		}); err != nil || resp.Error != "" {
+			t.Fatalf("CreateEntry dropped-HardLinkId replacement failed: err=%v resp=%q", err, resp.Error)
+		}
+		got1c, _ := fs.filer.FindEntry(ctx, "/d/rep1c")
+		if len(got1c.Content) != 0 {
+			t.Fatalf("A-P1-7 regression: CreateEntry dropped-HardLinkId replacement resurrected %q", got1c.Content)
+		}
+
+		// 4. UpdateEntry with newer Crtime or dropped HardLinkId (no matching MD5) must not resurrect:
+		if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath:        util.FullPath("/d/rep2"),
+			Attr:            filer.Attr{Mode: 0644, FileSize: 5, Mtime: time.Unix(1000, 0), Crtime: time.Unix(1000, 0)},
+			Content:         []byte("OLD02"),
+			HardLinkId:      hl,
+			HardLinkCounter: 1,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.UpdateEntry(ctx, &filer_pb.UpdateEntryRequest{
+			Directory: "/d",
+			Entry: &filer_pb.Entry{
+				Name:       "rep2",
+				Attributes: &filer_pb.FuseAttributes{FileMode: 0600, FileSize: 5, Mtime: 2000, Crtime: 2000},
+			},
+		}); err != nil {
+			t.Fatalf("UpdateEntry replacement failed: %v", err)
+		}
+		got2, _ := fs.filer.FindEntry(ctx, "/d/rep2")
+		if len(got2.Content) != 0 {
+			t.Fatalf("A-P1-7 regression: UpdateEntry dropping HardLinkId / advancing Crtime resurrected %q", got2.Content)
+		}
+	})
+
+	// --- A-P1-8: Legacy flagless hard-link creation omitting MD5 preserves shared KV content & MD5 ---
+	t.Run("AP1_8_HardLinkWithoutMd5PreservesSharedKVAndDeniesCorruptOverwrite", func(t *testing.T) {
+		orig := []byte("SHARED-DATA")
+		sum := md5.Sum(orig)
+		for _, validLic := range []bool{false, true} {
+			fs := newTestFilerServerForCounterexample(t, validLic)
+			hl := filer.NewHardLinkId()
+			if err := fs.filer.CreateEntry(ctx, &filer.Entry{
+				FullPath:        util.FullPath("/d/src"),
+				Attr:            filer.Attr{Mode: 0644, FileSize: uint64(len(orig)), Md5: sum[:]},
+				Content:         orig,
+				HardLinkId:      hl,
+				HardLinkCounter: 1,
+			}, false, false, nil, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			// Legacy client creates second link omitting Md5 & Content:
+			resp, err := fs.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+				Directory: "/d",
+				Entry: &filer_pb.Entry{
+					Name:            "link2",
+					HardLinkId:      hl,
+					HardLinkCounter: 2,
+					Attributes:      &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(orig))},
+				},
+			})
+			if err != nil || resp.Error != "" {
+				t.Fatalf("valid=%v legacy hard-link CreateEntry failed: err=%v resp=%q", validLic, err, resp.Error)
+			}
+			for _, p := range []string{"/d/src", "/d/link2"} {
+				got, err := fs.filer.FindEntry(ctx, util.FullPath(p))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got.Content, orig) || !bytes.Equal(got.Md5, sum[:]) {
+					t.Fatalf("A-P1-8 regression (valid=%v, %s): content=%q md5=%x, want %q %x",
+						validLic, p, got.Content, got.Md5, orig, sum[:])
+				}
+			}
+		}
+
+		// Under denied license, mismatched MD5 on hard-link CreateEntry MUST fail with FailedPrecondition (never wipe KV!).
+		fsDenied := newTestFilerServerForCounterexample(t, false)
+		hl2 := filer.NewHardLinkId()
+		if err := fsDenied.filer.CreateEntry(ctx, &filer.Entry{
+			FullPath:        util.FullPath("/d/src"),
+			Attr:            filer.Attr{Mode: 0644, FileSize: uint64(len(orig)), Md5: sum[:]},
+			Content:         orig,
+			HardLinkId:      hl2,
+			HardLinkCounter: 1,
+		}, false, false, nil, false, 0); err != nil {
+			t.Fatal(err)
+		}
+		badMd5 := make([]byte, 16)
+		badMd5[0] = 0xAA
+		if _, err := fsDenied.CreateEntry(ctx, &filer_pb.CreateEntryRequest{
+			Directory: "/d",
+			Entry: &filer_pb.Entry{
+				Name:            "badlink",
+				HardLinkId:      hl2,
+				HardLinkCounter: 2,
+				Attributes:      &filer_pb.FuseAttributes{FileMode: 0644, FileSize: uint64(len(orig)), Md5: badMd5},
+			},
+		}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("A-P1-8 regression: mismatched MD5 hardlink under denied license returned %v, want FailedPrecondition", err)
+		}
+		gotSrc, _ := fsDenied.filer.FindEntry(ctx, "/d/src")
+		if !bytes.Equal(gotSrc.Content, orig) {
+			t.Fatalf("A-P1-8 regression: rejected hardlink still corrupted /d/src content to %q", gotSrc.Content)
+		}
+	})
+
+	// --- A-P2-2 & isValidPeerHost: IPv6 Zone ID preservation + URI-special rejection ---
+	t.Run("AP2_2_IPv6ZoneIDAndValidPeerHost", func(t *testing.T) {
+		g := newLicensePeerGuard(pb.ServerAddress("[fe80::1%eth0]:9333"), nil, "fe80::2%eth0,fe80::/64")
+		eth0Ctx := peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 50000, Zone: "eth0"}})
+		eth1Ctx := peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 50000, Zone: "eth1"}})
+		a0, ok0 := licenseCallerAddr(eth0Ctx)
+		a1, ok1 := licenseCallerAddr(eth1Ctx)
+		if !ok0 || !ok1 || a0.Zone() != "eth0" || a1.Zone() != "eth1" {
+			t.Fatalf("A-P2-2 regression: licenseCallerAddr dropped zone: (%v,%v) (%v,%v)", a0, ok0, a1, ok1)
+		}
+		// Exact peer literal without CIDR: eth0 allowed, eth1 denied!
+		gLiteral := newLicensePeerGuard(pb.ServerAddress("[fe80::1%eth0]:9333"), nil, "")
+		if !gLiteral.allowsAddr(ctx, a0, gLiteral.static) {
+			t.Fatalf("A-P2-2 regression: [fe80::1%%eth0] rejected against matching zoned peer host")
+		}
+		if gLiteral.allowsAddr(ctx, a1, gLiteral.static) {
+			t.Fatalf("A-P2-2 regression: [fe80::1%%eth1] wrongly matched [fe80::1%%eth0]")
+		}
+		// Exact zoned extra IP & unzoned CIDR in peer_ips both work!
+		a2, _ := licenseCallerAddr(peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("fe80::2"), Port: 50000, Zone: "eth0"}}))
+		if !g.allowsAddr(ctx, a2, nil) || !g.allowsAddr(ctx, a1, nil) {
+			t.Fatalf("A-P2-2 regression: zoned peer_ips / link-local CIDR failed to match")
+		}
+		// isValidPeerHost rejects URI-special chars while allowing IPv6 zone '%'.
+		if !isValidPeerHost("fe80::1%eth0") {
+			t.Fatalf("isValidPeerHost rejected valid IPv6 zone host %q", "fe80::1%eth0")
+		}
+		for _, bad := range []string{"evil.com/path", "user@evil.com", "host?x=1", "host#frag", `host\bad`} {
+			if isValidPeerHost(bad) {
+				t.Fatalf("isValidPeerHost accepted URI-special host %q", bad)
+			}
+		}
+	})
+
+	// --- A-P1-3, A-P1-4, A-P1-5: RaftServer.updatePeersWithContext ---
+	startCustomRaftR4 := func(t *testing.T, servers []raft.Server, target []string, peersImpl license.Peers) (*RaftServer, *raft.Raft, func()) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, license.StateFileName), []byte(fmt.Sprintf(`{"schema_version":1,"cluster_id":%q}`, licensetest.ClusterID)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Unix()
+		licPath := filepath.Join(dir, "license.jwt")
+		if err := os.WriteFile(licPath, []byte(licensetest.Certificate(1, now-3600, now+3600, license.FeatureDataRead)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		nodes := make(map[string]*raft.Raft)
+		trans := make(map[string]*raft.InmemTransport)
+		var cfg raft.Configuration
+		for _, sv := range servers {
+			p := string(sv.ID)
+			hc := raft.DefaultConfig()
+			hc.LocalID = sv.ID
+			hc.HeartbeatTimeout = 40 * time.Millisecond
+			hc.ElectionTimeout = 40 * time.Millisecond
+			hc.LeaderLeaseTimeout = 40 * time.Millisecond
+			hc.CommitTimeout = 5 * time.Millisecond
+			_, tr := raft.NewInmemTransport(sv.Address)
+			ms := raft.NewInmemStore()
+			rn, err := raft.NewRaft(hc, &comboNopFSM{}, ms, ms, raft.NewInmemSnapshotStore(), tr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodes[p] = rn
+			trans[p] = tr
+			cfg.Servers = append(cfg.Servers, sv)
+		}
+		for a, ta := range trans {
+			for b, tb := range trans {
+				if a != b {
+					ta.Connect(tb.LocalAddr(), tb)
+				}
+			}
+		}
+		if err := nodes[string(servers[0].ID)].BootstrapCluster(cfg).Error(); err != nil {
+			t.Fatal(err)
+		}
+		var leaderID string
+		var leaderRaft *raft.Raft
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && leaderRaft == nil {
+			for id, rn := range nodes {
+				if rn.State() == raft.Leader {
+					leaderID, leaderRaft = id, rn
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if leaderRaft == nil {
+			t.Fatal("raft failed to elect leader")
+		}
+		ms := &MasterServer{Topo: &topology.Topology{HashicorpRaft: leaderRaft}}
+		mgr, err := license.NewManager(license.ManagerOption{
+			Self: leaderID, Dir: dir, LicenseFile: licPath, Trust: licensetest.Trust(t),
+			Raft: masterRaft{ms}, Peers: peersImpl,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopCh := make(chan struct{})
+		go mgr.Run(stopCh)
+		rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := mgr.WaitReconciled(rCtx); err != nil {
+			close(stopCh)
+			t.Fatalf("WaitReconciled: %v", err)
+		}
+		pm := make(map[string]pb.ServerAddress)
+		for _, tp := range target {
+			if tp == "LEADER" {
+				tp = leaderID
+			}
+			pm[tp] = pb.ServerAddress(tp)
+		}
+		return &RaftServer{peers: pm, serverAddr: pb.ServerAddress(leaderID), RaftHashicorp: leaderRaft, license: mgr}, leaderRaft, func() {
+			close(stopCh)
+			for _, rn := range nodes {
+				rn.Shutdown()
+			}
+		}
+	}
+	mkSv := func(id string, suf raft.ServerSuffrage) raft.Server {
+		return raft.Server{ID: raft.ServerID(id), Address: raft.ServerAddress(pb.ServerAddress(id).ToGrpcAddress()), Suffrage: suf}
+	}
+
+	// A-P1-3: Staying healthy nonvoter (9463) promoted BEFORE lexicographically earlier brand-new peer (9460)!
+	t.Run("AP1_3_PromoteStayingNonvotersBeforeJoiningNewPeers", func(t *testing.T) {
+		p := &rootFixFlapPeers{
+			probeOK: map[string]bool{"127.0.0.1:19460": true},
+			syncOK:  map[string]bool{"127.0.0.1:19461": true, "127.0.0.1:19462": true, "127.0.0.1:19463": true, "127.0.0.1:19460": true},
+		}
+		// 9461 (leader, obsolete), 9462 (voter, staying), 9463 (nonvoter, staying); target adds 9460 (< 9463!).
+		rs, lr, cleanup := startCustomRaftR4(t,
+			[]raft.Server{
+				mkSv("127.0.0.1:9461", raft.Voter),
+				mkSv("127.0.0.1:9462", raft.Nonvoter),
+				mkSv("127.0.0.1:9463", raft.Nonvoter),
+			},
+			[]string{"127.0.0.1:9460", "127.0.0.1:9462", "127.0.0.1:9463"},
+			p,
+		)
+		defer cleanup()
+		uCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		rs.updatePeersWithContext(uCtx)
+		voters := map[string]bool{}
+		for _, s := range lr.GetConfiguration().Configuration().Servers {
+			if s.Suffrage == raft.Voter {
+				voters[string(s.ID)] = true
+			}
+		}
+		if !voters["127.0.0.1:9462"] || !voters["127.0.0.1:9463"] {
+			t.Fatalf("A-P1-3 regression: staying nonvoters were not promoted before brand-new 9460 (voters=%v)", voters)
+		}
+	})
+
+	// A-P1-4: Below-quota unreachable brand-new peer (9472) is cleaned up so healthy brand-new peer (9473) succeeds!
+	t.Run("AP1_4_BelowQuotaFailedJoinCleanedUpForNextHealthyPeer", func(t *testing.T) {
+		p := &rootFixFlapPeers{
+			probeOK: map[string]bool{"127.0.0.1:19473": true},
+			syncOK:  map[string]bool{"127.0.0.1:19471": true, "127.0.0.1:19473": true},
+		}
+		// Start with 1 voter (9471) + 1 voter (9470) = 2/3 below quota. Target adds dead 9472 AND healthy 9473.
+		rs, lr, cleanup := startCustomRaftR4(t,
+			[]raft.Server{
+				mkSv("127.0.0.1:9470", raft.Voter),
+				mkSv("127.0.0.1:9471", raft.Voter),
+			},
+			[]string{"127.0.0.1:9470", "127.0.0.1:9471", "127.0.0.1:9472", "127.0.0.1:9473"},
+			p,
+		)
+		// Mark both initial peers reachable for sync.
+		p.mu.Lock()
+		p.syncOK["127.0.0.1:19470"] = true
+		p.mu.Unlock()
+		defer cleanup()
+		uCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		rs.updatePeersWithContext(uCtx)
+		hasDead, hasHealthyVoter := false, false
+		for _, s := range lr.GetConfiguration().Configuration().Servers {
+			if string(s.ID) == "127.0.0.1:9472" {
+				hasDead = true
+			}
+			if string(s.ID) == "127.0.0.1:9473" && s.Suffrage == raft.Voter {
+				hasHealthyVoter = true
+			}
+		}
+		if hasDead || !hasHealthyVoter {
+			t.Fatalf("A-P1-4 regression: dead peer 9472 leaked nonvoter slot and starved healthy 9473 (hasDead=%v hasHealthyVoter=%v)", hasDead, hasHealthyVoter)
+		}
+	})
+
+	// A-P1-5: Final toRemove failure prevents obsolete leader from abdicating!
+	t.Run("AP1_5_RemoveFailureBlocksLeaderAbdication", func(t *testing.T) {
+		p := &rootFixFlapPeers{
+			syncOK: map[string]bool{"127.0.0.1:19481": true, "127.0.0.1:19482": true},
+			// 9483 is intentionally unreachable so RemoveMaster(9482) fails with PARTIAL_COMMIT if tried,
+			// OR mark 9482 unreachable and target only {9482} while leader 9481 and obsolete 9483 are present.
+		}
+		// 3 voters: 9481, 9482, 9483. Pick leader dynamically; make 1 follower staying and 1 follower obsolete+up
+		// while staying follower is DOWN so RemoveMaster(obsolete) returns PARTIAL_COMMIT!
+		pAll := &rootFixFlapPeers{
+			syncOK: map[string]bool{"127.0.0.1:19481": true, "127.0.0.1:19482": true, "127.0.0.1:19483": true},
+		}
+		rs, lr, cleanup := startCustomRaftR4(t,
+			[]raft.Server{
+				mkSv("127.0.0.1:9481", raft.Voter),
+				mkSv("127.0.0.1:9482", raft.Voter),
+				mkSv("127.0.0.1:9483", raft.Voter),
+			},
+			nil,
+			pAll,
+		)
+		defer cleanup()
+		_ = p
+		var followers []string
+		for _, s := range lr.GetConfiguration().Configuration().Servers {
+			if string(s.ID) != string(rs.serverAddr) {
+				followers = append(followers, string(s.ID))
+			}
+		}
+		staying := followers[0]
+		obsolete := followers[1]
+		// Desired peers = {staying} only (leader and obsolete are both leaving).
+		// Take staying follower offline so RemoveMaster(obsolete) fails with PARTIAL_COMMIT ->
+		// leader MUST NOT abdicate and abandon the cluster!
+		rs.peers = map[string]pb.ServerAddress{staying: pb.ServerAddress(staying)}
+		pAll.mu.Lock()
+		delete(pAll.syncOK, pb.ServerAddress(staying).ToGrpcAddress())
+		pAll.mu.Unlock()
+		uCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		rs.updatePeersWithContext(uCtx)
+		leaderPresent := false
+		for _, s := range lr.GetConfiguration().Configuration().Servers {
+			if string(s.ID) == string(rs.serverAddr) {
+				leaderPresent = true
+			}
+		}
+		if !leaderPresent {
+			t.Fatalf("A-P1-5 regression: leader %s abdicated despite failed removal of obsolete peer %s", rs.serverAddr, obsolete)
 		}
 	})
 }

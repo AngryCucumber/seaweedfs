@@ -58,7 +58,7 @@ func (m *Manager) retryPromotions() {
 				continue
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), retryInterval)
-			if err := m.JoinMaster(ctx, id, addr, true); err != nil {
+			if err := m.joinMaster(ctx, id, addr, true, true); err != nil {
 				glog.V(1).Infof("license: promoting master %s again: %v", id, err)
 			}
 			cancel()
@@ -125,13 +125,17 @@ func (m *Manager) RetryPromotion(ctx context.Context, id string) error {
 	if err := m.probePeer(id, addr); err != nil {
 		return err
 	}
-	return m.JoinMaster(ctx, id, addr, true)
+	return m.joinMaster(ctx, id, addr, true, true)
 }
 
 // JoinMaster adds a master in two phases (plan 3.3 item 7): add as nonvoter,
 // push license state and ledger, then re-verify term & state rev before
 // promoting to voter.
 func (m *Manager) JoinMaster(ctx context.Context, id, address string, voter bool) error {
+	return m.joinMaster(ctx, id, address, voter, false)
+}
+
+func (m *Manager) joinMaster(ctx context.Context, id, address string, voter, pendingOnly bool) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	term, err := m.leaderTerm()
@@ -141,6 +145,14 @@ func (m *Manager) JoinMaster(ctx context.Context, id, address string, voter bool
 	mem, err := m.raft.Membership()
 	if err != nil {
 		return err
+	}
+	if pendingOnly {
+		m.mu.Lock()
+		_, stillPending := m.pendingVoters[id]
+		m.mu.Unlock()
+		if !stillPending || !mem.has(id) {
+			return nil
+		}
 	}
 	if mem.isVoter(id) {
 		m.mu.Lock()

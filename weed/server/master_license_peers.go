@@ -38,8 +38,9 @@ const (
 // connect from the address of a raft member, a -peers master, or an address
 // in master.license.peer_ips (plan 1.3). It does not depend on gRPC TLS.
 type licensePeerGuard struct {
-	static []string       // hosts of this master and its -peers (used before Raft membership is ready)
-	extra  []netip.Prefix // master.license.peer_ips
+	static     []string       // hosts of this master and its -peers (used before Raft membership is ready)
+	extra      []netip.Prefix // master.license.peer_ips (unzoned IPs and CIDRs)
+	extraAddrs []netip.Addr   // master.license.peer_ips (zoned IPv6 link-local literals)
 
 	mu          sync.Mutex
 	resolved    map[string]resolvedHost
@@ -80,7 +81,11 @@ func newLicensePeerGuard(self pb.ServerAddress, peers map[string]pb.ServerAddres
 		}
 		if addr, err := netip.ParseAddr(s); err == nil {
 			addr = addr.Unmap()
-			g.extra = append(g.extra, netip.PrefixFrom(addr, addr.BitLen()))
+			if addr.Zone() != "" {
+				g.extraAddrs = append(g.extraAddrs, addr)
+			} else {
+				g.extra = append(g.extra, netip.PrefixFrom(addr, addr.BitLen()))
+			}
 			continue
 		}
 		pfx, err := netip.ParsePrefix(s)
@@ -115,7 +120,7 @@ func licensePeerHost(addr string) string {
 // voters/nonvoters (plus explicit master.license.peer_ips) are accepted so
 // a removed master loses access immediately.
 func (ms *MasterServer) checkLicensePeer(ctx context.Context) error {
-	ip := licenseCallerIP(ctx)
+	caller, hasCaller := licenseCallerAddr(ctx)
 	var hosts []string
 	if m, err := (masterRaft{ms}).Membership(); err == nil && (len(m.Voters) > 0 || len(m.Nonvoters) > 0) {
 		for _, id := range m.Voters {
@@ -127,26 +132,49 @@ func (ms *MasterServer) checkLicensePeer(ctx context.Context) error {
 	} else {
 		hosts = append(hosts, ms.licensePeers.static...)
 	}
-	if ip != nil && ms.licensePeers.allows(ctx, ip, hosts) {
+	if hasCaller && ms.licensePeers.allowsAddr(ctx, caller, hosts) {
 		return nil
 	}
-	ms.licensePeers.logDenied(ip, hosts)
-	return status.Errorf(codes.PermissionDenied, "license: caller %v is not a master of this cluster", ip)
+	callerStr := "<nil>"
+	if hasCaller {
+		callerStr = caller.String()
+	}
+	ms.licensePeers.logDenied(callerStr, hosts)
+	return status.Errorf(codes.PermissionDenied, "license: caller %s is not a master of this cluster", callerStr)
 }
 
-func licenseCallerIP(ctx context.Context) net.IP {
+func licenseCallerAddr(ctx context.Context) (netip.Addr, bool) {
 	pr, ok := peer.FromContext(ctx)
 	if !ok || pr.Addr == nil {
-		return nil
+		return netip.Addr{}, false
 	}
 	if a, ok := pr.Addr.(*net.TCPAddr); ok {
-		return a.IP
+		addr, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			return netip.Addr{}, false
+		}
+		if a.Zone != "" {
+			addr = addr.WithZone(a.Zone)
+		}
+		return addr.Unmap(), true
 	}
 	host, _, err := net.SplitHostPort(pr.Addr.String())
 	if err != nil {
+		return netip.Addr{}, false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func licenseCallerIP(ctx context.Context) net.IP {
+	addr, ok := licenseCallerAddr(ctx)
+	if !ok {
 		return nil
 	}
-	return net.ParseIP(host)
+	return addr.AsSlice()
 }
 
 // allows reports whether ip is in master.license.peer_ips or is an address
@@ -158,9 +186,22 @@ func (g *licensePeerGuard) allows(ctx context.Context, ip net.IP, hosts []string
 	if !ok {
 		return false
 	}
+	return g.allowsAddr(ctx, caller, hosts)
+}
+
+func (g *licensePeerGuard) allowsAddr(ctx context.Context, caller netip.Addr, hosts []string) bool {
+	if !caller.IsValid() {
+		return false
+	}
 	caller = caller.Unmap()
+	for _, a := range g.extraAddrs {
+		if a == caller {
+			return true
+		}
+	}
+	callerNoZone := caller.WithZone("")
 	for _, n := range g.extra {
-		if n.Contains(caller) {
+		if n.Contains(callerNoZone) {
 			return true
 		}
 	}
@@ -333,7 +374,7 @@ func (g *licensePeerGuard) resolve(host string) []netip.Addr {
 	return addrs
 }
 
-func (g *licensePeerGuard) logDenied(ip net.IP, hosts []string) {
+func (g *licensePeerGuard) logDenied(caller string, hosts []string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if time.Since(g.lastDenyLog) < licensePeerDenyLogInterval {
@@ -352,8 +393,8 @@ func (g *licensePeerGuard) logDenied(ip net.IP, hosts []string) {
 	if g.deniedSince > 0 {
 		more = fmt.Sprintf(" (%d more refused in the last minute)", g.deniedSince)
 	}
-	glog.Warningf("license: refused a master-to-master license RPC from %v%s; master hosts: %s; add the address to master.license.peer_ips if a master connects from it (NAT, another interface)",
-		ip, more, strings.Join(masters, ","))
+	glog.Warningf("license: refused a master-to-master license RPC from %s%s; master hosts: %s; add the address to master.license.peer_ips if a master connects from it (NAT, another interface)",
+		caller, more, strings.Join(masters, ","))
 	g.lastDenyLog = time.Now()
 	g.deniedSince = 0
 }

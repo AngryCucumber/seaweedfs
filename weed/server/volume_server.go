@@ -60,12 +60,6 @@ type VolumeServer struct {
 	license                 *license.Node
 	licenseStop             chan struct{}
 	licenseStopOnce         sync.Once
-	knownVolMu              sync.Mutex
-	knownVolServers         map[string]struct{}
-	knownVolDenied          map[string]time.Time
-	knownVolRefreshedAt     time.Time
-	knownVolNextSeq         uint64
-	knownVolAppliedSeq      uint64
 }
 
 func NewVolumeServer(adminMux, publicMux *http.ServeMux, ip string,
@@ -212,47 +206,13 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 	if err != nil {
 		return false
 	}
-	const (
-		cacheTTL         = 5 * time.Second
-		negCacheTTL      = time.Second
-		maxNegCacheSize  = 64
-		masterRPCTimeout = 3 * time.Second
-	)
-	now := time.Now()
-	vs.knownVolMu.Lock()
-	for k, ts := range vs.knownVolDenied {
-		if now.Sub(ts) >= negCacheTTL {
-			delete(vs.knownVolDenied, k)
-		}
-	}
-	if vs.knownVolServers != nil && now.Sub(vs.knownVolRefreshedAt) < cacheTTL {
-		if _, ok := vs.knownVolServers[target]; ok {
-			vs.knownVolMu.Unlock()
-			return true
-		}
-		if _, ok := vs.knownVolDenied[target]; ok {
-			vs.knownVolMu.Unlock()
-			return false
-		}
-		// Bound refresh frequency only if many distinct unknown targets are
-		// probed within negCacheTTL; a single newly joined volume server
-		// triggers an immediate topology refresh instead of a 1s blackout.
-		if len(vs.knownVolDenied) >= maxNegCacheSize && now.Sub(vs.knownVolRefreshedAt) < negCacheTTL {
-			vs.knownVolMu.Unlock()
-			return false
-		}
-	}
-	vs.knownVolNextSeq++
-	refreshSeq := vs.knownVolNextSeq
-	vs.knownVolMu.Unlock()
-
 	master := vs.GetMaster(ctx)
 	if master == "" {
 		return false
 	}
-	queryCtx, cancel := context.WithTimeout(ctx, masterRPCTimeout)
+	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	servers := make(map[string]struct{})
+	matched := false
 	err = pb.WithMasterClient(false, master, vs.grpcDialOption, false, func(client master_pb.SeaweedClient) error {
 		resp, err := client.VolumeList(queryCtx, &master_pb.VolumeListRequest{})
 		if err != nil {
@@ -265,8 +225,9 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 			for _, rack := range dc.RackInfos {
 				for _, dn := range rack.DataNodeInfos {
 					sa := pb.NewServerAddressFromDataNode(dn)
-					if gaddr, gerr := canonicalVolumePeerAddr(string(sa)); gerr == nil {
-						servers[gaddr] = struct{}{}
+					if gaddr, gerr := canonicalVolumePeerAddr(string(sa)); gerr == nil && gaddr == target {
+						matched = true
+						return nil
 					}
 				}
 			}
@@ -277,31 +238,7 @@ func (vs *VolumeServer) isClusterVolumeServer(ctx context.Context, addr pb.Serve
 		glog.V(1).Infof("license: verify volume peer %s against master %s: %v", addr, master, err)
 		return false
 	}
-	refreshedAt := time.Now()
-	vs.knownVolMu.Lock()
-	for k, ts := range vs.knownVolDenied {
-		if refreshedAt.Sub(ts) >= negCacheTTL {
-			delete(vs.knownVolDenied, k)
-		}
-	}
-	if refreshSeq > vs.knownVolAppliedSeq {
-		vs.knownVolServers = servers
-		vs.knownVolRefreshedAt = refreshedAt
-		vs.knownVolAppliedSeq = refreshSeq
-	}
-	_, ok := vs.knownVolServers[target]
-	if ok {
-		delete(vs.knownVolDenied, target)
-	} else if refreshedAt.Sub(vs.knownVolRefreshedAt) < negCacheTTL {
-		if vs.knownVolDenied == nil {
-			vs.knownVolDenied = make(map[string]time.Time)
-		}
-		if len(vs.knownVolDenied) < maxNegCacheSize {
-			vs.knownVolDenied[target] = vs.knownVolRefreshedAt
-		}
-	}
-	vs.knownVolMu.Unlock()
-	return ok
+	return matched
 }
 
 func (vs *VolumeServer) Reload() {

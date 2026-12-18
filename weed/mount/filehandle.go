@@ -54,9 +54,6 @@ type FileHandle struct {
 	// needs no look at the chunks, which uploads append concurrently.
 	lastWriteTsNs int64
 	chunkTsNs     atomic.Int64
-	// chunkSeq increments on every addUploadedChunk so doFlush only clears
-	// dirtyMetadata if no new chunk landed while CreateEntry was in flight.
-	chunkSeq atomic.Uint64
 
 	// for debugging
 	mirrorFile *os.File
@@ -100,9 +97,6 @@ func (fh *FileHandle) GetEntry() *LockedEntry {
 
 func (fh *FileHandle) SetEntry(entry *filer_pb.Entry) {
 	if entry != nil {
-		if entry.Attributes == nil {
-			entry.Attributes = &filer_pb.FuseAttributes{}
-		}
 		fileSize := filer.FileSize(entry)
 		entry.Attributes.FileSize = fileSize
 		var resolveManifestErr error
@@ -181,7 +175,6 @@ func (fh *FileHandle) addUploadedChunk(chunk *filer_pb.FileChunk) {
 	defer fh.entryLock.RUnlock()
 	fh.AddChunks([]*filer_pb.FileChunk{chunk})
 	fh.entryChunkGroup.AddChunk(chunk)
-	fh.chunkSeq.Add(1)
 }
 
 func (fh *FileHandle) ReleaseHandle() {
